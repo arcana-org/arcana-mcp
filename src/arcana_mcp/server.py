@@ -1,0 +1,326 @@
+"""MCP tools for one Arcana installation, over stdio or OAuth-protected HTTP."""
+
+import argparse
+import asyncio
+import json
+from collections.abc import Callable
+from typing import Annotated, Any, Literal
+from urllib.parse import urlsplit
+
+import jwt
+from mcp.server.auth.middleware.auth_context import get_access_token
+from mcp.server.auth.provider import AccessToken
+from mcp.server.auth.routes import (
+    build_resource_metadata_url,
+    cors_middleware,
+)
+from mcp.server.auth.settings import AuthSettings
+from mcp.server.fastmcp import FastMCP
+from mcp.server.fastmcp.exceptions import ToolError
+from mcp.server.transport_security import TransportSecuritySettings
+from mcp.types import ToolAnnotations
+from pydantic import AnyHttpUrl, Field
+from starlette.applications import Starlette
+from starlette.middleware.base import BaseHTTPMiddleware
+from starlette.responses import JSONResponse
+from starlette.routing import Route
+
+from .client import ArcanaClient, ArcanaError
+from .config import ConfigError, Settings
+
+READ_SCOPE = "arcana.read"
+RUN_SCOPE = "arcana.test.run"
+
+
+class AccessTokenVerifier:
+    """Accept RS256 OAuth access tokens for this resource from the configured issuer."""
+
+    def __init__(self, settings: Settings):
+        self.issuer = settings.issuer
+        self.resource = settings.resource_url
+        self.keys = jwt.PyJWKClient(settings.jwks_url, timeout=5)
+
+    async def verify_token(self, token: str) -> AccessToken | None:
+        try:
+            header = jwt.get_unverified_header(token)
+            if header.get("alg") != "RS256" or header.get("typ", "").lower() not in {
+                "at+jwt",
+                "application/at+jwt",
+            }:
+                return None
+            key = await asyncio.to_thread(self.keys.get_signing_key_from_jwt, token)
+            claims = jwt.decode(
+                token,
+                key.key,
+                algorithms=["RS256"],
+                issuer=self.issuer,
+                audience=self.resource,
+                options={"require": ["iss", "aud", "exp", "iat", "sub", "client_id"]},
+            )
+            scope = claims.get("scope", "")
+            if (
+                not isinstance(scope, str)
+                or not isinstance(claims["client_id"], str)
+                or not claims["client_id"]
+            ):
+                return None
+            return AccessToken(
+                token=token,
+                client_id=claims["client_id"],
+                scopes=scope.split(),
+                expires_at=int(claims["exp"]),
+                resource=self.resource,
+                subject=claims["sub"],
+            )
+        except (jwt.PyJWTError, TypeError, ValueError, OverflowError, AttributeError):
+            return None
+
+
+class ArcanaMCP(FastMCP):
+    deployment: Settings
+
+    def streamable_http_app(self) -> Starlette:
+        auth = self.settings.auth
+        if auth is None or auth.resource_server_url is None:
+            raise ConfigError("Configure MCP OAuth before enabling HTTP")
+        app = super().streamable_http_app()
+        metadata_url = build_resource_metadata_url(auth.resource_server_url)
+        path = urlsplit(str(metadata_url)).path
+
+        # OAuth identifiers are compared as strings. The SDK's AnyHttpUrl
+        # normalizes a bare-origin issuer by appending "/" during serialization.
+        async def metadata(request):
+            return JSONResponse(
+                {
+                    "resource": self.deployment.resource_url,
+                    "authorization_servers": [self.deployment.issuer],
+                    "scopes_supported": [READ_SCOPE, RUN_SCOPE]
+                    if self.deployment.enable_test_runs
+                    else [READ_SCOPE],
+                    "bearer_methods_supported": ["header"],
+                },
+                headers={"Cache-Control": "public, max-age=3600"},
+            )
+
+        methods = ["GET", "OPTIONS"]
+        route = Route(path, cors_middleware(metadata, methods), methods=methods)
+        app.router.routes[:] = [
+            r for r in app.router.routes if getattr(r, "path", None) != path
+        ] + [route]
+
+        if self.deployment.enable_test_runs:
+
+            async def challenge_run_scope(request, call_next):
+                response = await call_next(request)
+                if getattr(request.state, "arcana_needs_run_scope", False):
+                    challenge = (
+                        f'Bearer error="insufficient_scope", scope="{READ_SCOPE} {RUN_SCOPE}", '
+                        f'resource_metadata="{metadata_url}"'
+                    )
+                    return JSONResponse(
+                        {"error": "insufficient_scope"},
+                        status_code=403,
+                        headers={"WWW-Authenticate": challenge},
+                    )
+                return response
+
+            app.add_middleware(BaseHTTPMiddleware, dispatch=challenge_run_scope)
+
+        return app
+
+
+def create_server(
+    settings: Settings, *, client_factory: Callable[[], ArcanaClient] | None = None
+) -> ArcanaMCP:
+    """Create a server without connecting to Arcana or the authorization server."""
+    auth = verifier = security = None
+    if settings.transport == "streamable-http":
+        auth = AuthSettings(
+            issuer_url=AnyHttpUrl(settings.issuer),
+            resource_server_url=AnyHttpUrl(settings.resource_url),
+            required_scopes=[READ_SCOPE],
+        )
+        verifier = AccessTokenVerifier(settings)
+        public = urlsplit(settings.resource_url)
+        security = TransportSecuritySettings(
+            allowed_hosts=[public.netloc],
+            allowed_origins=[f"{public.scheme}://{public.netloc}"],
+        )
+    server = ArcanaMCP(
+        "Arcana",
+        instructions="Inspect the FreeBSD fleet and its jails. Test submission queues work in a jail.",
+        host=settings.bind_host,
+        port=settings.port,
+        auth=auth,
+        token_verifier=verifier,
+        transport_security=security,
+        stateless_http=True,
+        json_response=True,
+    )
+    server.deployment = settings
+    factory = client_factory or (
+        lambda: ArcanaClient(
+            settings.base_url,
+            settings.token,
+            verify=settings.ca_file or True,
+        )
+    )
+    read_only = ToolAnnotations(
+        readOnlyHint=True,
+        destructiveHint=False,
+        idempotentHint=True,
+        openWorldHint=True,
+    )
+    submit = ToolAnnotations(
+        readOnlyHint=False,
+        destructiveHint=True,
+        idempotentHint=False,
+        openWorldHint=True,
+    )
+
+    def require_access(*, submit_test: bool = False) -> None:
+        if settings.transport == "streamable-http":
+            token = get_access_token()
+            if token is None or READ_SCOPE not in token.scopes:
+                raise ToolError(f"Missing required scope {READ_SCOPE}")
+            if submit_test and RUN_SCOPE not in token.scopes:
+                # JSON transport waits for the tool result before sending HTTP headers.
+                request = server.get_context().request_context.request
+                if request is not None:
+                    request.state.arcana_needs_run_scope = True
+                raise ToolError(f"Missing required scope {RUN_SCOPE}")
+
+    async def call(
+        method: str, *args: str, **kwargs: str | int | None
+    ) -> dict[str, Any]:
+        require_access()
+        try:
+            async with factory() as client:
+                return await getattr(client, method)(*args, **kwargs)
+        except ArcanaError as error:
+            raise ToolError(f"{error.code}: {error.message}") from None
+
+    @server.tool(annotations=read_only)
+    async def list_hosts() -> dict[str, Any]:
+        """List FreeBSD hosts visible to this server's Arcana identity."""
+        return await call("list_hosts")
+
+    @server.tool(annotations=read_only)
+    async def get_host_capabilities(host_id: str) -> dict[str, Any]:
+        """Read the agent version and capabilities for an inventoried host."""
+        return await call("get_host_capabilities", host_id)
+
+    @server.tool(annotations=read_only)
+    async def list_jails(host_id: str) -> dict[str, Any]:
+        """List the running and configured jails on one host."""
+        return await call("list_jails", host_id)
+
+    @server.tool(annotations=read_only)
+    async def get_jail(host_id: str, jail_name: str) -> dict[str, Any]:
+        """Read operational and configuration details for a named jail."""
+        return await call("get_jail", host_id, jail_name)
+
+    @server.tool(annotations=read_only)
+    async def get_jail_network(host_id: str, jail_name: str) -> dict[str, Any]:
+        """Read the named jail's network inventory and VNET status."""
+        return await call("get_jail_network", host_id, jail_name)
+
+    @server.tool(annotations=read_only)
+    async def get_jail_routes(
+        host_id: str,
+        jail_name: str,
+        family: Literal["ipv4", "ipv6"] = "ipv6",
+        limit: Annotated[int, Field(ge=1, le=256)] = 100,
+    ) -> dict[str, Any]:
+        """Read routes in the named VNET jail's default FIB for one address family."""
+        return await call(
+            "get_jail_routes", host_id, jail_name, family=family, limit=limit
+        )
+
+    @server.tool(annotations=read_only)
+    async def list_test_jobs(
+        host_id: str,
+        jail_name: str,
+        limit: Annotated[int, Field(ge=1, le=100)] = 25,
+    ) -> dict[str, Any]:
+        """List recent test jobs in one jail, newest first, to recover a job ID after an interrupted submission."""
+        if settings.write_host and (host_id, jail_name) != (
+            settings.write_host,
+            settings.write_jail,
+        ):
+            raise ToolError("Test jobs are restricted to the configured target")
+        return await call("list_test_jobs", host_id, jail_name, limit=limit)
+
+    @server.tool(annotations=read_only)
+    async def get_test_job(host_id: str, job_id: str) -> dict[str, Any]:
+        """Read a jail test job's status. An ordinary Arcana job is outside this tool's scope."""
+        if settings.write_host and host_id != settings.write_host:
+            raise ToolError("Test jobs are restricted to the configured target")
+        return await call(
+            "get_test_job", host_id, job_id, expected_jail=settings.write_jail or None
+        )
+
+    if settings.enable_test_runs:
+
+        @server.tool(annotations=submit)
+        async def run_test_profile(
+            host_id: str, jail_name: str, profile: str
+        ) -> dict[str, Any]:
+            """Queue an administrator-defined test profile in the configured jail. Inspect the returned job separately."""
+            require_access(submit_test=True)
+            if (host_id, jail_name) != (settings.write_host, settings.write_jail):
+                raise ToolError(
+                    "Test submissions are restricted to the configured host and jail"
+                )
+            return await call("run_test_profile", host_id, jail_name, profile)
+
+    @server.resource("arcana://test-policy", mime_type="application/json")
+    def test_policy() -> str:
+        """Discover whether this deployment offers test submission and which jail it targets."""
+        require_access()
+        return json.dumps(
+            {
+                "submission_enabled": settings.enable_test_runs,
+                "host_id": settings.write_host or None,
+                "jail_name": settings.write_jail or None,
+                "submission_scope": RUN_SCOPE
+                if auth and settings.enable_test_runs
+                else None,
+            }
+        )
+
+    @server.prompt()
+    def inspect_jail(
+        host_id: Annotated[str, Field(pattern=r"^[0-9a-f]{1,8}$")],
+        jail_name: Annotated[
+            str, Field(pattern=r"^[A-Za-z0-9_][A-Za-z0-9_.-]{0,254}$")
+        ],
+    ) -> str:
+        """Inspect one jail's state, addresses, and routing with read-only tools."""
+        require_access()
+        return (
+            f"Inspect jail {jail_name} on host {host_id} using get_jail and get_host_capabilities. "
+            "Summarize its observed state. If it is a running VNET jail, use get_jail_network "
+            "and get_jail_routes for IPv4 and IPv6 to report its interfaces and default routes. "
+            "Identify missing data or truncated results. Use read-only tools throughout."
+        )
+
+    return server
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "--transport", choices=["stdio", "streamable-http"], default="stdio"
+    )
+    args = parser.parse_args()
+    try:
+        settings = Settings.from_env(args.transport)
+        server = create_server(settings)
+    except ConfigError as error:
+        parser.error(str(error))
+    server.run(settings.transport)
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,87 @@
+# Arcana MCP
+
+A Model Context Protocol server for the [Arcana FreeBSD fleet manager](https://github.com/arcana-org/arcana). A client can inspect a jail by its host ID and full jail name, read its network context, and submit a predefined Kyua test to a running jail. Inventory uses Arcana's existing RESTCONF API. Test submission requires support for run-test-profile on the Console and target Agent.
+
+The client speaks MCP to the adapter over stdio or Streamable HTTP. The adapter speaks RESTCONF to the Arcana Console, which forwards the `arcana-jobs:submit` RPC to the target Agent. The Agent resolves the jail, drops privileges and runs Kyua. See the [MCP transports](https://modelcontextprotocol.io/specification/2025-11-25/basic/transports) and [RESTCONF, RFC 8040](https://www.rfc-editor.org/rfc/rfc8040).
+
+## Try it locally
+
+Use Python 3.11 or later. Install from this checkout.
+
+```sh
+python3 -m venv .venv
+.venv/bin/python -m pip install .
+.venv/bin/arcana-mcp --help
+```
+
+Give the adapter an HTTPS console URL and the path to a private file containing a freshly issued Arcana API token. Use a read token from an account with access to the hosts you want to inspect. A private console CA can be supplied with `ARCANA_CA_FILE`.
+
+For Codex CLI, add a stdio server to your existing `~/.codex/config.toml`. Replace both absolute paths with the local paths on the machine running Codex.
+
+```toml
+[mcp_servers.arcana]
+command = "/absolute/path/to/arcana-mcp/.venv/bin/arcana-mcp"
+
+[mcp_servers.arcana.env]
+ARCANA_BASE_URL = "https://arcana.example.net"
+ARCANA_TOKEN_FILE = "/absolute/path/to/arcana-read.token"
+```
+
+Restart the client and ask it to list the visible hosts and the jails on one host. Stdio carries MCP messages on stdout. The backend token stays in the server process.
+
+## Operations
+
+| Tool | Purpose |
+| --- | --- |
+| `list_hosts` | Enumerate hosts visible to the backend Arcana account. |
+| `list_jails` | List configured and runtime jails on a specified host. |
+| `get_jail` | Inspect an exact host and jail, including runtime state. |
+| `get_jail_network` | Read the mounted network model when a running VNET jail exposes it. Identify shared-stack or unavailable networking explicitly. |
+| `get_jail_routes` | Read IPv4 or IPv6 routes from the running VNET jail's default FIB. Returns up to 256 entries per call and flags truncation. |
+| `get_host_capabilities` | Check the capabilities advertised by a specific agent. |
+| `run_test_profile` | Queue a named, operator-installed test in the configured jail. Returns an Arcana job ID. |
+| `list_test_jobs` | Find recent test jobs in an exact host and jail, including after a lost submission response. |
+| `get_test_job` | Poll a test-profile job on its original host. |
+
+Host IDs come from `list_hosts`. Jail names use the full FreeBSD name, including `parent.child` for a nested jail. A numeric JID describes a running instance and can change or be reused.
+
+Clients can use the `inspect_jail` prompt for a read-only inspection of state, interfaces and routes. The `arcana://test-policy` resource reports whether the deployment accepts test submissions and which host and jail it serves.
+
+## Run the jail smoke profile
+
+1. Enable Developer Mode for a designated test host and install an administrator-defined test profile and suite. Follow [the native installation and smoke test](docs/native.md).
+2. Start a dedicated adapter with a fresh write token from an Arcana account scoped to the test host. Add these entries to its environment:
+   ```toml
+   ARCANA_MCP_ENABLE_TEST_RUNS = "true"
+   ARCANA_MCP_WRITE_HOST = "1a2b3c4d"
+   ARCANA_MCP_WRITE_JAIL = "lab.smoke"
+   ```
+3. Ask the client to run profile `smoke` on that exact target and poll the returned job ID. An older agent can still provide inventory. It must advertise test-profile support before submission.
+
+If the connection drops during submission, use `list_test_jobs` for that host and jail and compare the profile title and creation time. Poll the matching job ID. Multiple simultaneous submissions of the same profile can be indistinguishable, and resubmitting can start a second test.
+
+## Remote MCP
+
+The same tools are available over Streamable HTTP at `/mcp`. Configure an OAuth issuer for the MCP audience and terminate TLS on your reverse proxy. Register your MCP client with that issuer. Connect ChatGPT or another remote MCP client to the external HTTPS resource URL.
+
+```sh
+export ARCANA_BASE_URL=https://arcana.example.net
+export ARCANA_TOKEN_FILE=/absolute/path/to/arcana-read.token
+export ARCANA_MCP_ISSUER=https://identity.example.net
+export ARCANA_MCP_JWKS_URL=https://identity.example.net/.well-known/jwks.json
+export ARCANA_MCP_RESOURCE_URL=https://mcp.example.net/mcp
+arcana-mcp --transport streamable-http
+```
+
+The default listener is `127.0.0.1:8000`. Forward the public hostname and the MCP request and response headers through the proxy. Configure the issuer to sign access JWTs with RS256 and type `at+jwt` or `application/at+jwt`. Tokens must carry `iss`, `aud`, `exp`, `iat`, `sub`, and `client_id`. The OAuth access token must be issued for `ARCANA_MCP_RESOURCE_URL` with the `arcana.read` scope. Test submission also needs `arcana.test.run`, the write target configuration, and a backend Arcana account authorized for that host. The external issuer handles client sign-in and consent.
+
+Each deployment uses one backend Arcana service identity. Its authorized MCP callers share that account's read visibility. Use separate deployments and separate backend tokens for tenants or users who require different fleet visibility.
+
+## Verification
+
+```sh
+.venv/bin/python -m pip install -e '.[test]'
+.venv/bin/python -m pytest -q
+```
+
+The Python tests run with isolated fixtures. Native installation and jail testing are maintained in Arcana. See [native setup](docs/native.md).
