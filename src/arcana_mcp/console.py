@@ -14,6 +14,7 @@ DISCOVERY = {
     "/restconf/data/arcana-console:plugins",
     "/restconf/data/arcana-console:update",
     "/restconf/data/arcana-console:cluster",
+    "/.well-known/host-meta", "/.well-known/assetlinks.json",
     "/api/health", "/restconf", "/restconf/yang-library-version",
     "/restconf/operations", "/restconf/data/ietf-yang-library:yang-library",
     "/restconf/data/ietf-yang-schema-mount:schema-mounts",
@@ -27,6 +28,22 @@ PRIVATE = re.compile(
 QUERY = {"fields", "depth", "content", "with-defaults", "insert", "point",
          "filter", "start-time", "stop-time", "offset", "limit", "direction",
          "sort-by", "where", "sublist-limit"}
+HANDLER_QUERY = {
+    "api_notifications": {"after"},
+    "api_restconf_page_stream": {"fleet", "sub"},
+    "api_sdwan_plan": {"edges"},
+    "api_sdwan_record": {"swvc", "policy", "since", "jail", "edge"},
+    "api_sdwan_audit": {"q"},
+    "api_sdwan_sen": {"q"},
+    "api_sdwan_san": {"q"},
+    "api_update_notes": {"component", "from", "to"},
+    "api_update": {"fresh"},
+}
+HOST_READS = {"api_watch", "api_pending_commit", "api_notifications"}
+SUBSCRIPTION = re.compile(
+    r"/restconf/data/arcana-fleet:fleet(?:/host=[0-9a-f]{1,15})?/"
+    r"ietf-subscribed-notifications:establish-subscription"
+)
 STREAMS = {"api_restconf_stream", "api_restconf_subscription",
            "api_restconf_fleet_stream", "api_restconf_page_stream"}
 
@@ -62,7 +79,16 @@ def restricted(path):
 
 
 def catalog(search, offset, limit, rules):
-    rows = [{"path": p, "handler": h, "methods": m} for p, h, m in ROUTES]
+    rows = []
+    for pattern, handler, methods in ROUTES:
+        row = {"path": pattern, "handler": handler, "methods": methods}
+        if handler in HANDLER_QUERY:
+            row["query"] = sorted(HANDLER_QUERY[handler])
+        if handler in HOST_READS and "GET" in methods:
+            row["default_read"] = True
+        if handler in STREAMS:
+            row["tool"] = "console_events"
+        rows.append(row)
     rows.extend({"operation": op, "model": f"/yang/{module}.json"} for op, module in OPERATIONS)
     matches = [r for r in rows if search.casefold() in str(r).casefold()]
     return {"total": len(matches), "items": matches[offset:offset + limit],
@@ -92,7 +118,7 @@ def decode(data):
 async def sample(response, count):
     events, data, size = [], [], 0
     # Count bytes before framing so a peer cannot buffer an unbounded line.
-    buffer = b""
+    buffer = bytearray()
     metadata = {}
     try:
         async with asyncio.timeout(10):
@@ -100,36 +126,47 @@ async def sample(response, count):
                 size += len(chunk)
                 if size > MAX_RESPONSE:
                     raise ArcanaError("response_limit", "Console stream too large.")
-                *lines, buffer = (buffer + chunk).split(b"\n")
+                buffer.extend(chunk)
+                if b"\n" not in chunk:
+                    continue
+                *lines, buffer = buffer.split(b"\n")
                 for line in lines:
                     line = line.rstrip(b"\r")
                     if line.startswith(b"data:"):
                         data.append(line[5:].lstrip(b" "))
                     elif line.startswith((b"event:", b"id:")):
                         key, value = line.split(b":", 1)
-                        metadata[key.decode()] = value.strip().decode("utf8", "replace")
+                        text = value.strip().decode("utf8", "replace")
+                        if sensitive(text):
+                            raise ArcanaError("restricted", "Sensitive event metadata withheld.")
+                        metadata[key.decode()] = text
                     elif not line and data:
                         events.append({**metadata, "data": decode(b"\n".join(data))})
-                        metadata.clear()
                         data.clear()
                         if len(events) == count:
                             return {"events": events, "timed_out": False}
+                    if not line:
+                        metadata.clear()
     except TimeoutError:
         return {"events": events, "timed_out": True}
     return {"events": events, "timed_out": False}
 
 
 async def request(client, rules, method, path, query=None, body=None, etag=None,
-                  yang_patch=False, events=0, with_origin=False):
+                  yang_patch=False, events=0, with_origin=False, last_event_id=None):
     handler, methods = route(path)
     write = method not in ("GET", "OPTIONS")
-    public = method == "GET" and (path in DISCOVERY or handler == "api_yang_module")
+    public = method == "GET" and (path in DISCOVERY or handler == "api_yang_module"
+                                 or handler in HOST_READS)
     if (method not in methods or restricted(path)
             or not (public or f"{method} {path}" in rules)):
         raise ArcanaError("restricted", "This method and path are not enabled.")
     if bool(events) != (handler in STREAMS) or not 0 <= events <= 50:
         raise invalid()
-    if query and (set(query) - QUERY or len(str(query)) > 4096 or sensitive(query)):
+    allowed = HANDLER_QUERY.get(handler, QUERY)
+    if query and (set(query) - allowed or len(str(query)) > 4096 or sensitive(query)):
+        raise invalid()
+    if handler == "api_notifications" and query and not re.fullmatch(r"[0-9]{1,20}", query["after"]):
         raise invalid()
     if with_origin and (method != "GET" or not path.startswith(
             "/restconf/ds/ietf-datastores:operational/")):
@@ -142,6 +179,16 @@ async def request(client, rules, method, path, query=None, body=None, etag=None,
     if etag and not re.fullmatch(r'(?:W/)?"[!#-~]{1,256}"|\*', etag):
         raise invalid()
     headers = {"Accept": "text/event-stream" if events else MEDIA_TYPE + ", application/json"}
+    if handler == "api_host_meta":
+        headers["Accept"] = "application/xrd+xml"
+    if last_event_id is not None:
+        pattern = (r"(?:fleet|sub-[0-9]+)(?:@[0-9:.TZ+-]{1,39})?"
+                   if handler == "api_restconf_page_stream" else r"[0-9:.TZ+-]{1,39}")
+        parts = last_event_id.split(";") if handler == "api_restconf_page_stream" else [last_event_id]
+        if (not events or handler == "api_restconf_subscription" or len(last_event_id) > 2048
+                or not all(re.fullmatch(pattern, part) for part in parts)):
+            raise invalid()
+        headers["Last-Event-ID"] = last_event_id
     if etag:
         headers["If-Match" if write else "If-None-Match"] = etag
     if yang_patch and (method != "PATCH" or not body or "ietf-yang-patch:yang-patch" not in body):
@@ -173,6 +220,11 @@ async def request(client, rules, method, path, query=None, body=None, etag=None,
                         raise ArcanaError("response_limit", "Console response too large.")
                     data.extend(chunk)
                 if data:
+                    if handler == "api_host_meta" and media == "application/xrd+xml":
+                        # Only accept the relative discovery link exposed by Arcana.
+                        if not re.search(rb"""<Link\s+rel=['"]restconf['"]\s+href=['"]/restconf['"]\s*/>""", data):
+                            raise ArcanaError("invalid_response", "Unexpected RESTCONF discovery link.")
+                        return {**result, "data": {"restconf": "/restconf"}}
                     if events or not (media.endswith("+json") or media == "application/json"):
                         raise ArcanaError("invalid_response", "Expected Console JSON.")
                     result["data"] = decode(data)
@@ -181,3 +233,20 @@ async def request(client, rules, method, path, query=None, body=None, etag=None,
         if write:
             raise ArcanaError("outcome_unknown", "Check Console before retrying.") from None
         raise ArcanaError("unavailable", "Console request failed.") from None
+
+
+async def subscribe(client, rules, path, inputs, count):
+    """Consume exactly the new subscription on the configured Console."""
+    if not SUBSCRIPTION.fullmatch(path) or not 1 <= count <= 50:
+        raise invalid()
+    created = await request(client, rules, "POST", path,
+                            body={"ietf-subscribed-notifications:input": inputs})
+    try:
+        number = created["data"]["ietf-subscribed-notifications:output"]["id"]
+    except (TypeError, KeyError):
+        raise ArcanaError("invalid_response", "Missing subscription ID.") from None
+    if type(number) is not int or not 1 <= number <= 0x7fffffff:
+        raise ArcanaError("invalid_response", "Invalid subscription ID.")
+    # Do not follow a URI from the response or retain this grant after the call.
+    target = f"/restconf/subscriptions/{number}"
+    return await request(client, ("GET " + target,), "GET", target, events=count)

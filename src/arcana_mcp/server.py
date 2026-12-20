@@ -237,9 +237,39 @@ def create_server(
     async def console_events(
         path: str, count: Annotated[int, Field(ge=1, le=50)] = 5,
         query: dict[str, str] | None = None,
+        last_event_id: str | None = None,
     ) -> dict[str, Any]:
         """Sample a granted JSON stream or subscription for up to ten seconds."""
-        return await console_call("GET", path, events=count, query=query)
+        return await console_call("GET", path, events=count, query=query,
+                                  last_event_id=last_event_id)
+
+    @server.tool(annotations=read_only)
+    async def get_console_host_state(
+        host_id: Annotated[str, Field(pattern=r"^[0-9a-f]{1,16}$")],
+        view: Literal["watch", "notifications", "pending-commit"],
+        after: Annotated[int, Field(ge=0, le=18446744073709551615)] | None = None,
+    ) -> dict[str, Any]:
+        """Read watch statistics, pending commit or notification records after a cursor."""
+        if after is not None and view != "notifications":
+            raise ToolError("Only notification records use an after cursor.")
+        path = f"/restconf/data/arcana-console:hosts/host={host_id}/{view}"
+        query = {"after": str(after)} if after is not None else None
+        return await console_call("GET", path, query=query)
+
+    if any(rule.startswith("POST ") and console.SUBSCRIPTION.fullmatch(rule[5:]) for rule in rules):
+        @server.tool(annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=False,
+                                                 idempotentHint=False, openWorldHint=True))
+        async def console_subscribe(
+            path: str, inputs: dict[str, Any],
+            count: Annotated[int, Field(ge=1, le=50)] = 5,
+        ) -> dict[str, Any]:
+            """Establish and sample a granted NETCONF or operational YANG Push subscription."""
+            require_access()
+            try:
+                async with factory() as client:
+                    return await console.subscribe(client, rules, path, inputs, count)
+            except ArcanaError as error:
+                raise ToolError(f"{error.code}: {error.message}") from None
 
     if any(not rule.startswith(("GET ", "OPTIONS ")) for rule in rules):
         @server.tool(annotations=submit)

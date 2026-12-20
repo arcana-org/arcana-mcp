@@ -129,3 +129,83 @@ async def test_operational_with_origin_is_valueless():
                               query={"fields": "hostname;release"}, with_origin=True)
         with pytest.raises(ArcanaError):
             await console.request(c, (), "GET", "/restconf", with_origin=True)
+
+
+async def test_host_meta_relative_link_only():
+    def response(req):
+        assert req.headers["accept"] == "application/xrd+xml"
+        return httpx.Response(200, headers={"content-type": "application/xrd+xml"},
+                              content=b"<XRD><Link rel='restconf' href='/restconf'/></XRD>")
+    async with client(response) as c:
+        result = await console.request(c, (), "GET", "/.well-known/host-meta")
+        assert result["data"] == {"restconf": "/restconf"}
+
+
+@pytest.mark.parametrize("view", ["notifications", "pending-commit", "watch"])
+async def test_host_state(view):
+    path = "/restconf/data/arcana-console:hosts/host=a9/" + view
+    query = {"after": "3"} if view == "notifications" else None
+
+    def response(req):
+        assert req.method == "GET" and dict(req.url.params) == (query or {})
+        return httpx.Response(200, json={"arcana-console:" + view: {}})
+
+    async with client(response) as c:
+        await console.request(c, (), "GET", path, query=query)
+        with pytest.raises(ArcanaError):
+            await console.request(c, (), "POST", path.replace(view, "keep-commit"))
+        with pytest.raises(ArcanaError):
+            await console.request(c, (), "GET", path, query={"after": "-1"})
+
+
+@pytest.mark.parametrize("page", [False, True])
+async def test_stream_replay(page):
+    path = "/restconf/streams/" + ("page" if page else "fleet") + "/json"
+    cursor = ("fleet@" if page else "") + "2026-12-21T01:23:45Z"
+    def response(req):
+        assert req.headers["last-event-id"] == cursor
+        return httpx.Response(200, headers={"content-type": "text/event-stream"},
+                              content=b'event: stale\n\n: heartbeat\n\ndata: {"ok":true}\n\n')
+    async with client(response) as c:
+        grant = ("GET " + path,)
+        result = await console.request(c, grant, "GET", path, events=1, last_event_id=cursor)
+        assert result["events"] == [{"data": {"ok": True}}]
+        with pytest.raises(ArcanaError):
+            await console.request(c, grant, "GET", path, events=1, last_event_id=cursor + "\r\n")
+
+
+SUB = "/restconf/data/arcana-fleet:fleet/host=a9/ietf-subscribed-notifications:establish-subscription"
+
+
+async def test_subscription_grant_follows_only_returned_id():
+    calls = []
+    def response(req):
+        calls.append((req.method, req.url.host, req.url.path))
+        if req.method == "POST":
+            return httpx.Response(200, json={"ietf-subscribed-notifications:output": {
+                "id": 42, "ietf-restconf-subscribed-notifications:uri": "https://invalid.example/other",
+            }})
+        return httpx.Response(200, headers={"content-type": "text/event-stream"},
+                              content=b'data: {"sample":1}\n\n')
+    rules = ("POST " + SUB,)
+    async with client(response) as c:
+        with pytest.raises(ArcanaError):
+            await console.subscribe(c, (), SUB, {"stream": "NETCONF"}, 1)
+        result = await console.subscribe(c, rules, SUB, {"stream": "NETCONF"}, 1)
+        assert result["events"] == [{"data": {"sample": 1}}]
+        with pytest.raises(ArcanaError):
+            await console.request(c, rules, "GET", "/restconf/subscriptions/42", events=1)
+    assert calls == [("POST", "console.invalid", SUB),
+                     ("GET", "console.invalid", "/restconf/subscriptions/42")]
+    tools = await create_server(Settings(BASE, "fixture", console_rules=rules)).list_tools()
+    assert "console_subscribe" in {t.name for t in tools}
+
+
+@pytest.mark.parametrize("number", [None, False, -1, 2**31, "../other"])
+async def test_subscription_rejects_invalid_ids(number):
+    def response(req):
+        assert req.method == "POST"
+        return httpx.Response(200, json={"ietf-subscribed-notifications:output": {"id": number}})
+    async with client(response) as c:
+        with pytest.raises(ArcanaError, match="Invalid subscription"):
+            await console.subscribe(c, ("POST " + SUB,), SUB, {"stream": "NETCONF"}, 1)

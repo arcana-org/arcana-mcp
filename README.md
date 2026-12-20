@@ -38,6 +38,8 @@ Stdio uses the configured backend identity directly. Codex MCP OAuth login appli
 | `console_catalog` | Search route patterns, methods, operation names and versioned YANG form paths. |
 | `console_read` | Fetch discovery, models and granted RESTCONF JSON. Supports OPTIONS and conditional GET. |
 | `console_events` | Sample a granted JSON notification stream or subscription. |
+| `get_console_host_state` | Inspect a host's watch, retained notifications or pending commit. |
+| `console_subscribe` | Create and consume a granted NETCONF or YANG Push subscription in one call. |
 | `console_change` | Invoke an explicitly granted action or update on a dedicated stdio deployment. |
 | `get_host_stats` | Read FreeBSD release, CPU load, memory and swap counters. |
 | `list_services` | Read rc.d service names and available state on a host or named jail. |
@@ -146,3 +148,25 @@ retries a mutation or follows redirects.
 
 Regenerate the index from a trusted checkout with
 `python3 scripts/catalog.py ../arcana > src/arcana_mcp/catalog.py`.
+
+### Host state and event replay
+
+Use `get_console_host_state(host_id, view="notifications", after=0)` for
+retained records. Pass the response's `last` as `after` for the next poll.
+The `watch` and `pending-commit` views take no cursor. They do not settle
+pending changes. To resume a granted host, fleet or page stream, pass the
+previous event's `id` as `last_event_id` to `console_events`. A stream may
+return fewer events than requested when its time or connection ends.
+
+For a one-shot subscription, grant a dedicated stdio server the exact POST
+path, replacing `a9` with an authorized host ID.
+
+```text
+POST /restconf/data/arcana-fleet:fleet/host=a9/ietf-subscribed-notifications:establish-subscription
+```
+
+Call `console_subscribe` with that path, a count and `inputs={"stream":"NETCONF"}`.
+For operational YANG Push use the Console's `ietf-yang-push:datastore` and
+periodic or on-change input instead. The adapter consumes the returned
+subscription number once on the configured origin. It ignores the returned
+URI and discards the temporary GET grant when the sample ends.
