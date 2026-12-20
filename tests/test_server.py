@@ -130,6 +130,21 @@ class ServerTests(unittest.IsolatedAsyncioTestCase):
         await server.call_tool("list_test_jobs", args)
         backend.list_test_jobs.assert_awaited_once_with("abcd", "qa", limit=25)
 
+    async def test_routes_scope_and_fib(self):
+        backend = AsyncMock()
+        backend.__aenter__.return_value = backend
+        backend.get_routes.return_value = {"routes": []}
+        server = create_server(BASE, client_factory=lambda: backend)
+        args = {"host_id": "abcd", "jail_name": "edge", "fib": 2}
+        await server.call_tool("get_routes", args)
+        backend.get_routes.assert_awaited_once_with(
+            "abcd", jail_name="edge", family="ipv6", limit=100, fib=2, destination=None, offset=None
+        )
+        for fib in [-1, 65535, True]:
+            with self.assertRaises(ToolError):
+                await server.call_tool("get_routes", dict(args, fib=fib))
+        self.assertEqual(backend.get_routes.await_count, 1)
+
     async def test_jail_routes_defaults_and_schema(self):
         backend = AsyncMock()
         backend.__aenter__.return_value = backend
@@ -258,6 +273,10 @@ class ServerTests(unittest.IsolatedAsyncioTestCase):
                 {
                     "list_hosts",
                     "get_host_capabilities",
+                    "list_monitors",
+                    "list_jobs",
+                    "get_host_network",
+                    "get_routes",
                     "list_jails",
                     "get_jail",
                     "get_jail_network",

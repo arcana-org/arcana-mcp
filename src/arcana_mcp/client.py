@@ -4,10 +4,11 @@ import asyncio
 import base64
 import binascii
 import json
+from ipaddress import ip_address
 import re
 import ssl
 from typing import Any
-from urllib.parse import urlsplit
+from urllib.parse import quote, urlsplit
 
 import httpx
 
@@ -32,6 +33,9 @@ JAIL_FIELDS = (
     "lne",
 )
 JOB_FIELDS = ("id", "kind", "state", "jail", "ok", "created", "started", "finished")
+PROGRESS_FIELDS = ("confirm-by", "steps-done", "steps-total")
+SAMPLE_FIELDS = ("time", "delay", "ipdv", "loss", "min", "max", "sent", "received")
+JOB_STATES = ("queued", "running", "done", "cancelled", "unconfirmed")
 
 
 class ArcanaError(Exception):
@@ -305,6 +309,9 @@ class ArcanaClient:
             "developer_mode": agent.get("developer-mode") is True,
         }
 
+    async def get_host_network(self, host_id: str) -> dict:
+        return {"host_id": host_id, "interfaces": await self._interfaces(_host(host_id))}
+
     async def get_jail_network(self, host_id: str, jail_name: str) -> dict:
         jail = (await self.get_jail(host_id, jail_name))["jail"]
         vnet = jail.get("vnet")
@@ -319,9 +326,16 @@ class ArcanaClient:
         }
         if jail.get("state") != "running" or vnet is False:
             return result
-        path = _lne(host_id, jail) + "/ietf-interfaces:interfaces"
+        result["interfaces"] = await self._interfaces(_lne(host_id, jail))
+        return result
+
+    async def _interfaces(self, root: str) -> list[dict]:
+        path = root + "/ietf-interfaces:interfaces"
+        interfaces = []
         fields = (
             "interface(name;type;enabled;oper-status;if-index;"
+            "ietf-network-instance:bind-ni-name;arcana-interfaces:tunnel-fib;"
+            "arcana-interfaces:tunnel(local;remote);"
             "ietf-ip:ipv4/address(ip;prefix-length;netmask);"
             "ietf-ip:ipv6/address(ip;prefix-length))"
         )
@@ -331,14 +345,52 @@ class ArcanaClient:
             iface = _select(row, ("name", "type", "enabled", "oper-status", "if-index"))
             if not isinstance(iface.get("name"), str):
                 raise _malformed()
+            binding = row.get("ietf-network-instance:bind-ni-name")
+            if binding is not None:
+                if not isinstance(binding, str) or not binding:
+                    raise _malformed()
+                iface["network_instance"] = binding
+            if "arcana-interfaces:tunnel-fib" in row:
+                fib = row["arcana-interfaces:tunnel-fib"]
+                if type(fib) is not int or not 0 <= fib <= 65534:
+                    raise _malformed()
+                iface["tunnel_fib"] = fib
+            if "arcana-interfaces:tunnel" in row:
+                tunnel = _object(row["arcana-interfaces:tunnel"])
+                iface["tunnel"] = _select(tunnel, ("local", "remote"))
             for family in ("ipv4", "ipv6"):
                 ip = _object(row.get(f"ietf-ip:{family}", {}))
                 iface[family] = [
                     _select(addr, ("ip", "prefix-length", "netmask"))
                     for addr in _rows(ip.get("address", []))
                 ]
-            result["interfaces"].append(iface)
-        return result
+            interfaces.append(iface)
+        return interfaces
+
+    async def _fib_name(self, instances: str, fib: int) -> str:
+        body = await self._request(
+            "GET", instances, fields="network-instance(name;arcana-network-instance:fib)"
+        )
+        table = _object(body.get("ietf-network-instance:network-instances"))
+        names = {}
+        for instance in _rows(table.get("network-instance", [])):
+            number = instance.get("arcana-network-instance:fib")
+            name = instance.get("name")
+            if (
+                type(number) is not int
+                or not 1 <= number <= 65534
+                or number in names
+                or not isinstance(name, str)
+                or not name
+                or not name.isprintable()
+            ):
+                raise _malformed()
+            names[number] = name
+        if len(set(names.values())) != len(names):
+            raise _malformed()
+        if fib not in names:
+            raise ArcanaError("unavailable", "FIB unavailable in the selected network.")
+        return names[fib]
 
     async def get_jail_routes(
         self,
@@ -347,21 +399,85 @@ class ArcanaClient:
         family: str = "ipv6",
         limit: int = 100,
     ) -> dict:
+        return await self.get_routes(host_id, _jail(jail_name), family, limit, 0)
+
+    async def get_routes(
+        self,
+        host_id: str,
+        jail_name: str | None = None,
+        family: str = "ipv6",
+        limit: int = 100,
+        fib: int = 0,
+        destination: str | None = None,
+        offset: int | None = None,
+    ) -> dict:
+        if destination is not None:
+            try:
+                address = ip_address(destination)
+            except ValueError:
+                raise _invalid("Use a numeric destination address.") from None
+            if not isinstance(destination, str) or offset is not None:
+                raise _invalid("Use either a destination or a page offset.")
+            family = f"ipv{address.version}"
+        if offset is not None and (type(offset) is not int or not 0 <= offset <= 4294967295):
+            raise _invalid("Use an unsigned 32-bit offset.")
         if (
             family not in ("ipv4", "ipv6")
             or type(limit) is not int
             or not 1 <= limit <= 256
         ):
             raise _invalid("Use ipv4 or ipv6 and a route limit between 1 and 256.")
-        jail = (await self.get_jail(host_id, jail_name))["jail"]
-        path = (
-            _lne(host_id, jail)
-            + f"/ietf-routing:routing/ribs/rib={family}-master/routes"
-        )
+        if type(fib) is not int or not 0 <= fib <= 65534:
+            raise _invalid("Use a FIB number between 0 and 65534.")
+        root = _host(host_id)
+        scope: dict[str, Any] = {"host_id": host_id}
+        if jail_name is not None:
+            jail = (await self.get_jail(host_id, jail_name))["jail"]
+            root = _lne(host_id, jail)
+            scope["jail_name"] = jail_name
+        if offset is not None:
+            params = {"family": "inet6" if family == "ipv6" else "inet",
+                      "fib": fib, "offset": offset}
+            if jail_name is not None:
+                params["jail"] = jail_name
+            reply = await self._request(
+                "POST", _host(host_id) + "/arcana-network:network/routes",
+                body={"arcana-network:input": params},
+            )
+            output = _object(reply.get("arcana-network:output"))
+            entries = []
+            for table in _rows(output.get("rt-family", [])):
+                if table.get("address-family") != ("Internet6" if family == "ipv6" else "Internet"):
+                    raise _malformed()
+                entries.extend(_rows(table.get("rt-entry", [])))
+            fields = ("destination", "gateway", "flags", "interface-name", "metric",
+                      "weight", "fib", "mtu", "path", "paths", "prefixlen", "nhop")
+            page = [_select(row, fields) for row in entries[:limit]]
+            more = len(entries) > limit or output.get("truncated") is True
+            return {
+                **scope, "family": family, "fib": fib, "offset": offset,
+                "paths": page, "total": output.get("total"), "truncated": more,
+                "next_offset": offset + len(page) if more and page else None,
+            }
+        if fib:
+            instances = root + "/ietf-network-instance:network-instances"
+            name = await self._fib_name(instances, fib)
+            scope.update(fib=fib, network_instance=name)
+            root = f"{instances}/network-instance={quote(name, safe='')}/vrf-root"
+        rib = root + f"/ietf-routing:routing/ribs/rib={family}-master"
         module = f"ietf-{family}-unicast-routing"
-        fields = f"route({module}:destination-prefix;source-protocol;next-hop)"
-        reply = await self._request("GET", path, fields=fields)
-        routes = _rows(_object(reply.get("ietf-routing:routes")).get("route", []))
+        if destination is not None:
+            scope["lookup"] = destination
+            reply = await self._request(
+                "POST", rib + "/active-route",
+                body={"ietf-routing:input": {module + ":destination-address": destination}},
+            )
+            output = _object(reply.get("ietf-routing:output"))
+            routes = [_object(output["route"])] if "route" in output else []
+        else:
+            fields = f"route({module}:destination-prefix;source-protocol;next-hop)"
+            reply = await self._request("GET", rib + "/routes", fields=fields)
+            routes = _rows(_object(reply.get("ietf-routing:routes")).get("route", []))
         selected = []
         for route in routes[:limit]:
             prefix = route.get(module + ":destination-prefix")
@@ -376,15 +492,15 @@ class ArcanaClient:
                     for item in gateways
                 ]
             else:
-                row["next_hops"] = (
-                    [_select(hop, ("outgoing-interface", module + ":next-hop-address"))]
-                    if hop
-                    else []
+                hop_fields = (
+                    "outgoing-interface",
+                    module + ":next-hop-address",
+                    "special-next-hop",
                 )
+                row["next_hops"] = [_select(hop, hop_fields)] if hop else []
             selected.append(row)
         return {
-            "host_id": host_id,
-            "jail_name": jail_name,
+            **scope,
             "family": family,
             "rib": family + "-master",
             "routes": selected,
@@ -393,7 +509,9 @@ class ArcanaClient:
         }
 
     async def run_test_profile(
-        self, host_id: str, jail_name: str, profile: str
+        self, host_id: str, jail_name: str, profile: str, *,
+        operation: str = "debug", selection: str | None = None,
+        parallelism: int | None = None,
     ) -> dict:
         host = _host(host_id)
         _jail(jail_name)
@@ -401,7 +519,31 @@ class ArcanaClient:
             r"[a-z0-9][a-z0-9_-]{0,39}", profile
         ):
             raise _invalid("Use a configured test profile ID.")
+        if operation not in ("debug", "list", "config", "prepare", "test", "report", "report-junit"):
+            raise _invalid("Unknown Kyua operation.")
+        change = {"jail": jail_name, "profile": profile}
+        if selection is not None:
+            component = r"[A-Za-z0-9_][A-Za-z0-9_.-]*"
+            if (
+                not isinstance(selection, str)
+                or len(selection) > 255
+                or not re.fullmatch(rf"{component}(?:/{component})*(?::{component})?", selection)
+                or operation in ("config", "prepare")
+                or (operation == "debug" and ":" not in selection)
+            ):
+                raise _invalid("Use a literal Kyua selection valid for this operation.")
+            change["selection"] = selection
+        if parallelism is not None:
+            if type(parallelism) is not int or not 1 <= parallelism <= 32:
+                raise _invalid("Use parallelism between 1 and 32.")
+            change["args"] = [f"parallelism={parallelism}"]
         capabilities = await self.get_host_capabilities(host_id)
+        if operation != "debug" or parallelism is not None:
+            if "kyua-suite" not in capabilities["features"]:
+                raise ArcanaError("unsupported", "This agent lacks kyua-suite.")
+            change["verb"] = operation
+        if selection is not None and "kyua-selection" not in capabilities["features"]:
+            raise ArcanaError("unsupported", "This agent lacks kyua-selection.")
         if TEST_FEATURE not in capabilities["features"]:
             raise ArcanaError(
                 "unsupported",
@@ -415,13 +557,7 @@ class ArcanaClient:
         jail = (await self.get_jail(host_id, jail_name))["jail"]
         if jail.get("state") != "running":
             raise ArcanaError("jail_not_running", "The selected jail is not running.")
-        body = {
-            "arcana-jobs:input": {
-                "change": [
-                    {"run-test-profile": {"jail": jail_name, "profile": profile}}
-                ]
-            }
-        }
+        body = {"arcana-jobs:input": {"change": [{"run-test-profile": change}]}}
         try:
             reply = await self._request(
                 "POST", host + "/arcana-jobs:submit", body=body, submit=True
@@ -444,46 +580,115 @@ class ArcanaClient:
             "jail_name": jail_name,
             "profile": profile,
             "job_id": ids[0],
+            **({"operation": operation} if "verb" in change else {}),
+            **({"selection": selection} if selection else {}),
         }
+
+    async def list_monitors(
+        self, host_id: str, jail_name: str | None = None,
+        limit: int = 25, samples: int = 5,
+    ) -> dict:
+        if jail_name is not None:
+            _jail(jail_name)
+        if type(limit) is not int or not 1 <= limit <= 100:
+            raise _invalid("Use a monitor limit between 1 and 100.")
+        if type(samples) is not int or not 0 <= samples <= 20:
+            raise _invalid("Use a sample count between 0 and 20.")
+        reply = await self._request(
+            "POST", _host(host_id) + "/arcana-probe:probes/read",
+            body={"arcana-probe:input": {"monitors": True}},
+        )
+        output = _object(reply.get("arcana-probe:output"))
+        # A host and a jail can have monitors with the same ID.
+        targets = [
+            row for row in _rows(output.get("target", []))
+            if row.get("jail") == jail_name
+        ]
+        monitors = []
+        for row in targets[:limit]:
+            if not isinstance(row.get("id"), str) or not row["id"]:
+                raise _malformed()
+            monitor = _select(row, (
+                "id", "class", "address", "family", "fib", "state", "since",
+                "sent", "received", "misses", "last-rtt",
+            ))
+            monitor["scope"] = "unknown"
+            if "local-only" in row:
+                if type(row["local-only"]) is not bool:
+                    raise _malformed()
+                monitor["scope"] = "local" if row["local-only"] else "remote"
+            history = _rows(row.get("sample", []))
+            # Arcana returns the oldest sample first.
+            recent = history[-samples:] if samples else []
+            monitor["samples"] = [_select(item, SAMPLE_FIELDS) for item in recent]
+            monitor["samples_truncated"] = len(history) > samples
+            monitors.append(monitor)
+        return {
+            "host_id": host_id,
+            "jail_name": jail_name,
+            **_select(output, ("probing", "time")),
+            "monitors": monitors,
+            "total": len(targets),
+            "truncated": len(targets) > limit,
+        }
+
+    async def list_jobs(
+        self, host_id: str, jail_name: str | None = None, limit: int = 25,
+        state: str | None = None, job_id: str | None = None,
+    ) -> dict:
+        if state is not None and state not in JOB_STATES:
+            raise _invalid("Use a valid Arcana job state.")
+        if job_id is not None and not _job_id(job_id):
+            raise _invalid("Use a decimal Arcana job ID.")
+        return await self._jobs(host_id, jail_name, limit, state=state, job_id=job_id)
 
     async def list_test_jobs(
         self, host_id: str, jail_name: str, limit: int = 25
     ) -> dict:
+        return await self._jobs(host_id, _jail(jail_name), limit, tests=True)
+
+    async def _jobs(
+        self, host_id: str, jail_name: str | None, limit: int, *,
+        tests: bool = False, state: str | None = None, job_id: str | None = None,
+    ) -> dict:
         host = _host(host_id)
-        _jail(jail_name)
+        if jail_name is not None:
+            _jail(jail_name)
         if type(limit) is not int or not 1 <= limit <= 100:
             raise _invalid("Use a job limit between 1 and 100.")
+        fields = JOB_FIELDS + (("title",) if tests else PROGRESS_FIELDS)
+        result_fields = tuple(key for key in fields if key not in ("id", "jail", "title"))
         reply = await self._request(
-            "GET",
-            host + "/arcana-jobs:jobs",
-            fields=f"job({';'.join(JOB_FIELDS)};title)",
+            "GET", host + "/arcana-jobs:jobs", fields=f"job({';'.join(fields)})"
         )
         queue = _object(reply.get("arcana-jobs:jobs"))
         matches = []
         for row in _rows(queue.get("job", [])):
-            if row.get("jail") != jail_name or row.get("kind") != TEST_FEATURE:
+            if row.get("jail") != jail_name:
                 continue
-            if not _job_id(row.get("id")) or row.get("state") not in (
-                "queued",
-                "running",
-                "done",
-                "cancelled",
-            ):
+            if (row.get("kind") == TEST_FEATURE) != tests:
+                continue
+            if state is not None and row.get("state") != state:
+                continue
+            if job_id is not None and row.get("id") != job_id:
+                continue
+            if not _job_id(row.get("id")) or row.get("state") not in JOB_STATES:
                 raise _malformed()
+            if not isinstance(row.get("kind"), str) or not row["kind"]:
+                raise _malformed()
+            if tests and row["state"] == "unconfirmed":
+                raise _malformed()
+            # RFC 7951 encodes int64 Epoch seconds as decimal strings.
+            for field in ("created", "started", "finished", "confirm-by"):
+                if field in row and (
+                    type(row[field]) not in (str, int)
+                    or not re.fullmatch(r"-?[0-9]{1,19}", str(row[field]))
+                    or not -(2**63) <= int(row[field]) < 2**63
+                ):
+                    raise _malformed()
             created = row.get("created")
-            # RFC 7951 represents int64 Epoch seconds as decimal strings.
-            if created is not None and (
-                type(created) not in (str, int)
-                or re.fullmatch(r"-?[0-9]{1,19}", str(created)) is None
-            ):
-                raise _malformed()
-            job = {
-                "job_id": row["id"],
-                **_select(
-                    row, ("kind", "state", "ok", "created", "started", "finished")
-                ),
-            }
-            if isinstance(row.get("title"), str):
+            job = {"job_id": row["id"], **_select(row, result_fields)}
+            if tests and isinstance(row.get("title"), str):
                 job["title"] = row["title"][:512]
             matches.append(
                 ((created is not None, int(created or 0), int(row["id"])), job)
@@ -584,7 +789,7 @@ def _test_result(step: dict) -> dict:
 
 
 def _case_outcome(result: dict) -> str:
-    # The worker executes exactly one "kyua debug" case. Its final line is
+    # Only a single-case debug verdict is recognized. Its final line is
     # emitted by Kyua after the case's own stdout/stderr. An exit code alone
     # cannot distinguish a pass, a skip, and an expected failure.
     status = result.get("runner_status")
@@ -593,6 +798,8 @@ def _case_outcome(result: dict) -> str:
     if status == "runner-error":
         return "runner_error"
     if status != "exited" or result["truncated"]:
+        return "unknown"
+    if re.search(r"(?m)^Kyua report(?:-junit)?$", result["output"]):
         return "unknown"
     lines = result["output"].rstrip("\r\n").splitlines()
     if not lines:

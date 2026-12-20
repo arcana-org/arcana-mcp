@@ -221,6 +221,27 @@ def create_server(
         return await call("get_jail", host_id, jail_name)
 
     @server.tool(annotations=read_only)
+    async def get_host_network(host_id: str) -> dict[str, Any]:
+        """Read host interfaces, addresses, network bindings and tunnel details."""
+        return await call("get_host_network", host_id)
+
+    @server.tool(annotations=read_only)
+    async def get_routes(
+        host_id: str,
+        jail_name: str | None = None,
+        family: Literal["ipv4", "ipv6"] = "ipv6",
+        limit: Annotated[int, Field(ge=1, le=256)] = 100,
+        fib: Annotated[int, Field(strict=True, ge=0, le=65534)] = 0,
+        destination: str | None = None,
+        offset: Annotated[int, Field(strict=True, ge=0, le=4294967295)] | None = None,
+    ) -> dict[str, Any]:
+        """Read host or VNET routes. Prefer destination for a longest match on large tables. Use offset=0 to page through individual paths."""
+        return await call(
+            "get_routes", host_id, jail_name=jail_name, family=family, limit=limit,
+            fib=fib, destination=destination, offset=offset,
+        )
+
+    @server.tool(annotations=read_only)
     async def get_jail_network(host_id: str, jail_name: str) -> dict[str, Any]:
         """Read the named jail's network inventory and VNET status."""
         return await call("get_jail_network", host_id, jail_name)
@@ -235,6 +256,29 @@ def create_server(
         """Read routes in the named VNET jail's default FIB for one address family."""
         return await call(
             "get_jail_routes", host_id, jail_name, family=family, limit=limit
+        )
+
+    @server.tool(annotations=read_only)
+    async def list_monitors(
+        host_id: str,
+        jail_name: str | None = None,
+        limit: Annotated[int, Field(ge=1, le=100)] = 25,
+        samples: Annotated[int, Field(ge=0, le=20)] = 5,
+    ) -> dict[str, Any]:
+        """Read existing monitors for the host alone or one named jail. Missing scope is unknown."""
+        return await call("list_monitors", host_id, jail_name=jail_name, limit=limit, samples=samples)
+
+    @server.tool(annotations=read_only)
+    async def list_jobs(
+        host_id: str,
+        jail_name: str | None = None,
+        limit: Annotated[int, Field(ge=1, le=100)] = 25,
+        state: Literal["queued", "running", "done", "cancelled", "unconfirmed"] | None = None,
+        job_id: str | None = None,
+    ) -> dict[str, Any]:
+        """Read non-test jobs for the host alone or one jail. Use unconfirmed for rollback deadlines in Epoch seconds."""
+        return await call(
+            "list_jobs", host_id, jail_name=jail_name, limit=limit, state=state, job_id=job_id
         )
 
     @server.tool(annotations=read_only)
@@ -264,7 +308,12 @@ def create_server(
 
         @server.tool(annotations=submit)
         async def run_test_profile(
-            host_id: str, jail_name: str, profile: str
+            host_id: str,
+            jail_name: str,
+            profile: str,
+            operation: Literal["debug", "list", "config", "prepare", "test", "report", "report-junit"] = "debug",
+            selection: Annotated[str, Field(max_length=255)] | None = None,
+            parallelism: Annotated[int, Field(strict=True, ge=1, le=32)] | None = None,
         ) -> dict[str, Any]:
             """Queue an administrator-defined test profile in the configured jail. Inspect the returned job separately."""
             require_access(submit_test=True)
@@ -272,7 +321,14 @@ def create_server(
                 raise ToolError(
                     "Test submissions are restricted to the configured host and jail"
                 )
-            return await call("run_test_profile", host_id, jail_name, profile)
+            options = {}
+            if operation != "debug":
+                options["operation"] = operation
+            if selection is not None:
+                options["selection"] = selection
+            if parallelism is not None:
+                options["parallelism"] = parallelism
+            return await call("run_test_profile", host_id, jail_name, profile, **options)
 
     @server.resource("arcana://test-policy", mime_type="application/json")
     def test_policy() -> str:

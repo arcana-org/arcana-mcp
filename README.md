@@ -27,13 +27,17 @@ ARCANA_BASE_URL = "https://arcana.example.net"
 ARCANA_TOKEN_FILE = "/absolute/path/to/arcana-read.token"
 ```
 
-Restart the client and ask it to list the visible hosts and the jails on one host. Stdio carries MCP messages on stdout. The backend token stays in the server process.
+Stdio uses the configured backend identity directly. Codex MCP OAuth login applies to Streamable HTTP servers only. Restart the client and ask it to list the visible hosts and the jails on one host. Stdio carries MCP messages on stdout. The backend token stays in the server process.
 
 ## Operations
 
 | Tool | Purpose |
 | --- | --- |
+| `list_monitors` | Read existing monitors on the host alone or in one named jail. Scope is local, remote or unknown. Returns the newest 0–20 samples per monitor in chronological order. |
+| `list_jobs` | Read non-test job metadata for the host alone or one named jail, newest first. Filter by decimal job ID or state. For `unconfirmed` jobs, `confirm-by` is the rollback deadline in Epoch seconds. |
 | `list_hosts` | Enumerate hosts visible to the backend Arcana account. |
+| `get_host_network` | Read host interfaces and addresses. Host and VNET interface results include network-instance names, tunnel FIBs and endpoints when reported. |
+| `get_routes` | Read IPv4 or IPv6 routes on a host or in a named VNET jail. Nonzero FIBs use the selected network's instance names. Returns up to 256 routes and flags truncation. |
 | `list_jails` | List configured and runtime jails on a specified host. |
 | `get_jail` | Inspect an exact host and jail, including runtime state. |
 | `get_jail_network` | Read the mounted network model when a running VNET jail exposes it. Identify shared-stack or unavailable networking explicitly. |
@@ -42,6 +46,8 @@ Restart the client and ask it to list the visible hosts and the jails on one hos
 | `run_test_profile` | Queue a named, operator-installed test in the configured jail. Returns an Arcana job ID. |
 | `list_test_jobs` | Find recent test jobs in an exact host and jail, including after a lost submission response. |
 | `get_test_job` | Poll a test-profile job on its original host. |
+
+For large routing tables, use `get_routes` with a numeric `destination` for a longest-prefix lookup. To walk individual paths, start at `offset=0` and follow `next_offset`. A page uses Arcana's network action and may still require a full kernel table scan. The default RIB read groups ECMP paths by destination.
 
 Host IDs come from `list_hosts`. Jail names use the full FreeBSD name, including `parent.child` for a nested jail. A numeric JID describes a running instance and can change or be reused.
 
@@ -57,6 +63,8 @@ Clients can use the `inspect_jail` prompt for a read-only inspection of state, i
    ARCANA_MCP_WRITE_JAIL = "lab.smoke"
    ```
 3. Ask the client to run profile `smoke` on that exact target and poll the returned job ID. An older agent can still provide inventory. It must advertise test-profile support before submission.
+
+Use `operation="list"` to browse the configured profile, then select a directory, program or `program:case` with `selection`. Debug requires a single case. Other operations are `test`, `report`, `report-junit`, `config` and `prepare`. The last two take no selection. Optional `parallelism` ranges from 1 to 32. Reports run tests and capture bounded output. Check the job's `ok`, exit status and truncation before interpreting a report. The case outcome can be unknown for suite jobs.
 
 If the connection drops during submission, use `list_test_jobs` for that host and jail and compare the profile title and creation time. Poll the matching job ID. Multiple simultaneous submissions of the same profile can be indistinguishable, and resubmitting can start a second test.
 

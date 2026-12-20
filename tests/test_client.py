@@ -483,3 +483,214 @@ async def test_profile_policy_fails_closed_before_submission(policy):
         with pytest.raises(ArcanaError) as caught:
             await api.run_test_profile("a9", "qa.child", "smoke")
         assert caught.value.code == "developer_mode_disabled"
+
+
+@pytest.mark.asyncio
+async def test_host_network_and_special_route():
+    iface = {
+        "name": "gre0",
+        "ietf-network-instance:bind-ni-name": "blue",
+        "arcana-interfaces:tunnel-fib": 0,
+        "arcana-interfaces:tunnel": {"local": "192.0.2.1", "extra": "omit"},
+    }
+    route = {
+        "ietf-ipv4-unicast-routing:destination-prefix": "192.0.2.0/24",
+        "next-hop": {"special-next-hop": "blackhole"},
+    }
+    async with client([
+        ("GET", HOST + "/ietf-interfaces:interfaces",
+         {"ietf-interfaces:interfaces": {"interface": [iface]}}),
+        ("GET", HOST + "/ietf-routing:routing/ribs/rib=ipv4-master/routes",
+         {"ietf-routing:routes": {"route": [route]}}),
+    ]) as api:
+        result = await api.get_host_network("a9")
+        row = result["interfaces"][0]
+        assert row["network_instance"] == "blue"
+        assert row["tunnel_fib"] == 0
+        assert row["tunnel"] == {"local": "192.0.2.1"}
+        result = await api.get_routes("a9", family="ipv4")
+        assert result["routes"][0]["next_hops"] == [{"special-next-hop": "blackhole"}]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("jail_name", [None, "qa.child"])
+async def test_named_fib_uses_selected_mount(jail_name):
+    root = HOST
+    requests = []
+    if jail_name:
+        requests.append(("GET", JAIL_PATH, {"arcana-jails:jail": [JAIL]}))
+        root += ("/ietf-logical-network-element:logical-network-elements/"
+                 "logical-network-element=qa.child/root")
+    instances = root + "/ietf-network-instance:network-instances"
+    table = {"network-instance": [{"name": "blue wan", "arcana-network-instance:fib": 2}]}
+    path = instances + "/network-instance=blue wan/vrf-root/ietf-routing:routing/ribs/rib=ipv6-master/routes"
+    requests.extend([
+        ("GET", instances, {"ietf-network-instance:network-instances": table}),
+        ("GET", path, {"ietf-routing:routes": {}}),
+    ])
+    async with client(requests) as api:
+        result = await api.get_routes("a9", jail_name, fib=2)
+        assert result["network_instance"] == "blue wan"
+        assert result["fib"] == 2
+        assert result.get("jail_name") == jail_name
+
+
+@pytest.mark.asyncio
+async def test_unavailable_fib_never_falls_back():
+    jail = ("GET", JAIL_PATH, {"arcana-jails:jail": [JAIL]})
+    path = (HOST + "/ietf-logical-network-element:logical-network-elements/"
+            "logical-network-element=qa.child/root/ietf-network-instance:network-instances")
+    async with client([jail, ("GET", path, {"ietf-network-instance:network-instances": {}})]) as api:
+        with pytest.raises(ArcanaError) as exc:
+            await api.get_routes("a9", "qa.child", fib=2)
+        assert exc.value.code == "unavailable"
+    shared = {"arcana-jails:jail": [{**JAIL, "vnet": False}]}
+    async with client([("GET", JAIL_PATH, shared)]) as api:
+        with pytest.raises(ArcanaError) as exc:
+            await api.get_routes("a9", "qa.child", fib=2)
+        assert exc.value.code == "unavailable"
+
+
+@pytest.mark.asyncio
+async def test_monitor_scope_and_sample_order():
+    def monitors(request):
+        assert json.loads(request.content) == {"arcana-probe:input": {"monitors": True}}
+        history = [{"time": str(i), "delay": "1.2", "extra": True} for i in range(3)]
+        rows = [
+            {"id": "edge", "local-only": True},
+            {"id": "edge", "jail": "qa.child", "local-only": False, "sample": history},
+            {"id": "legacy", "jail": "qa.child"},
+        ]
+        return httpx.Response(200, json={"arcana-probe:output": {"target": rows}})
+
+    read = ("POST", HOST + "/arcana-probe:probes/read", monitors)
+    async with client([read, read, read]) as api:
+        host = await api.list_monitors("a9")
+        assert host["total"] == 1 and host["monitors"][0]["scope"] == "local"
+        result = await api.list_monitors("a9", "qa.child", samples=2)
+        edge, legacy = result["monitors"]
+        assert edge["scope"] == "remote" and legacy["scope"] == "unknown"
+        assert edge["samples_truncated"]
+        assert edge["samples"] == [{"time": t, "delay": "1.2"} for t in ("1", "2")]
+        result = await api.list_monitors("a9", "qa.child", limit=1, samples=0)
+        assert result["truncated"] and result["monitors"][0]["samples"] == []
+
+
+@pytest.mark.asyncio
+async def test_jobs_scope_deadline_and_projection():
+    pending = {
+        "id": JOB_ID, "kind": "geneve", "state": "unconfirmed", "confirm-by": "1900000000",
+        "jail": "qa.child", "steps-done": 1, "steps-total": 2,
+    }
+
+    def jobs(request):
+        assert "title" not in request.url.params["fields"]
+        assert "confirm-by" in request.url.params["fields"]
+        rows = [
+            JOB,
+            {"kind": "route", "state": "running", "id": "2"},
+            {**pending, "id": "3", "jail": "other"},
+            {**pending, "id": "4", "state": "done"},
+            {**pending, "user": "private", "title": "omit", "error": "omit"},
+        ]
+        return httpx.Response(200, json={"arcana-jobs:jobs": {"job": rows}})
+
+    read = ("GET", HOST + "/arcana-jobs:jobs", jobs)
+    async with client([read] * 4) as api:
+        assert (await api.list_jobs("a9"))["total"] == 1
+        assert (await api.list_jobs("a9", "qa.child"))["total"] == 2
+        result = await api.list_jobs("a9", "qa.child", state="unconfirmed")
+        assert result["jobs"] == [{
+            "job_id": JOB_ID, "kind": "geneve", "state": "unconfirmed",
+            "confirm-by": "1900000000", "steps-done": 1, "steps-total": 2,
+        }]
+        assert (await api.list_jobs("a9", "qa.child", job_id="3"))["jobs"] == []
+
+
+@pytest.mark.asyncio
+async def test_invalid_monitor_scope_and_job_deadline():
+    output = {"target": [{"id": "edge", "local-only": "false"}]}
+    queue = {"job": [{"id": "1", "kind": "route", "state": "unconfirmed", "confirm-by": True}]}
+    async with client([
+        ("POST", HOST + "/arcana-probe:probes/read", {"arcana-probe:output": output}),
+        ("GET", HOST + "/arcana-jobs:jobs", {"arcana-jobs:jobs": queue}),
+    ]) as api:
+        with pytest.raises(ArcanaError, match="unexpected"):
+            await api.list_monitors("a9")
+        with pytest.raises(ArcanaError, match="unexpected"):
+            await api.list_jobs("a9")
+
+
+@pytest.mark.asyncio
+async def test_kyua_report_selection():
+    features = ["run-test-profile", "kyua-suite", "kyua-selection"]
+    caps = {"arcana-host:agent": {"feature": features, "developer-mode": True}}
+
+    def submit(request):
+        changes = json.loads(request.content)["arcana-jobs:input"]["change"]
+        assert changes == [{"run-test-profile": {
+            "jail": "qa.child", "profile": "net", "verb": "report",
+            "selection": "sys/net/if_test:basic", "args": ["parallelism=3"],
+        }}]
+        return httpx.Response(200, json={"arcana-jobs:output": {"id": [JOB_ID]}})
+
+    async with client([
+        ("GET", CAPS_PATH, caps),
+        ("GET", JAIL_PATH, {"arcana-jails:jail": [JAIL]}),
+        ("POST", HOST + "/arcana-jobs:submit", submit),
+    ]) as api:
+        result = await api.run_test_profile(
+            "a9", "qa.child", "net", operation="report",
+            selection="sys/net/if_test:basic", parallelism=3,
+        )
+        assert result["operation"] == "report" and result["job_id"] == JOB_ID
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("options", [
+    {"selection": "../case:x"}, {"selection": "sys/net"}, {"selection": "a:-x"},
+    {"operation": "config", "selection": "a"}, {"parallelism": 33},
+    {"parallelism": True}, {"operation": "exec"},
+])
+async def test_invalid_kyua_options(options):
+    async with client([]) as api:
+        with pytest.raises(ArcanaError) as error:
+            await api.run_test_profile("a9", "qa.child", "net", **options)
+        assert error.value.code == "invalid_argument"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("options", [{"operation": "list"}, {"selection": "a:x"}])
+async def test_legacy_agent_refuses_new_kyua_options(options):
+    async with client([("GET", CAPS_PATH, CAPS)]) as api:
+        with pytest.raises(ArcanaError) as error:
+            await api.run_test_profile("a9", "qa.child", "net", **options)
+        assert error.value.code == "unsupported"
+
+
+@pytest.mark.asyncio
+async def test_active_route_and_page():
+    module = "ietf-ipv4-unicast-routing"
+    def lookup(request):
+        assert json.loads(request.content) == {
+            "ietf-routing:input": {module + ":destination-address": "192.0.2.9"}
+        }
+        route = {module + ":destination-prefix": "192.0.2.0/24"}
+        return httpx.Response(200, json={"ietf-routing:output": {"route": route}})
+
+    def page(request):
+        assert json.loads(request.content)["arcana-network:input"] == {
+            "family": "inet", "jail": "qa.child", "fib": 2, "offset": 5
+        }
+        table = {"address-family": "Internet", "rt-entry": [{"destination": "default"}] * 2}
+        return httpx.Response(200, json={"arcana-network:output": {"rt-family": [table]}})
+
+    async with client([
+        ("POST", HOST + "/ietf-routing:routing/ribs/rib=ipv4-master/active-route", lookup),
+        ("GET", JAIL_PATH, {"arcana-jails:jail": [JAIL]}),
+        ("POST", HOST + "/arcana-network:network/routes", page),
+    ]) as api:
+        match = await api.get_routes("a9", destination="192.0.2.9")
+        assert match["routes"][0]["destination"] == "192.0.2.0/24"
+        result = await api.get_routes("a9", "qa.child", family="ipv4", fib=2, offset=5, limit=1)
+        assert result["next_offset"] == 6 and result["truncated"]
