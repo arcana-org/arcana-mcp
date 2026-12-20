@@ -35,6 +35,10 @@ Stdio uses the configured backend identity directly. Codex MCP OAuth login appli
 | --- | --- |
 | `list_monitors` | Read existing monitors on the host alone or in one named jail. Scope is local, remote or unknown. Returns the newest 0–20 samples per monitor in chronological order. |
 | `list_jobs` | Read non-test job metadata for the host alone or one named jail, newest first. Filter by decimal job ID or state. For `unconfirmed` jobs, `confirm-by` is the rollback deadline in Epoch seconds. |
+| `console_catalog` | Search route patterns, methods, operation names and versioned YANG form paths. |
+| `console_read` | Fetch discovery, models and granted RESTCONF JSON. Supports OPTIONS and conditional GET. |
+| `console_events` | Sample a granted JSON notification stream or subscription. |
+| `console_change` | Invoke an explicitly granted action or update on a dedicated stdio deployment. |
 | `list_hosts` | Enumerate hosts visible to the backend Arcana account. |
 | `get_host_network` | Read host interfaces and addresses. Host and VNET interface results include network-instance names, tunnel FIBs and endpoints when reported. |
 | `get_routes` | Read IPv4 or IPv6 routes on a host or in a named VNET jail. Nonzero FIBs use the selected network's instance names. Returns up to 256 routes and flags truncation. |
@@ -70,7 +74,7 @@ If the connection drops during submission, use `list_test_jobs` for that host an
 
 ## Remote MCP
 
-The same tools are available over Streamable HTTP at `/mcp`. Configure an OAuth issuer for the MCP audience and terminate TLS on your reverse proxy. Register your MCP client with that issuer. Connect ChatGPT or another remote MCP client to the external HTTPS resource URL.
+Read tools and optional scoped test submission are available over Streamable HTTP at `/mcp`. Configure an OAuth issuer for the MCP audience and terminate TLS on your reverse proxy. Register your MCP client with that issuer. Connect ChatGPT or another remote MCP client to the external HTTPS resource URL.
 
 ```sh
 export ARCANA_BASE_URL=https://arcana.example.net
@@ -93,3 +97,41 @@ Each deployment uses one backend Arcana service identity. Its authorized MCP cal
 ```
 
 The Python tests run with isolated fixtures. Native installation and jail testing are maintained in Arcana. See [native setup](docs/native.md).
+
+## Console and RESTCONF coverage
+
+Start with `console_catalog(search="jails")`, then use `console_read` on a
+returned model path or on `/restconf/operations`. Catalog patterns describe
+the Console router. The response lists built-in discovery paths and configured
+grants separately. The installed Console version, account privileges and
+mounted agent capabilities determine what works. The catalog includes
+interactive and receiver routes for reference. Use Console for authentication,
+enrolment, terminal sessions, private stores, key material and binary transfers.
+Use the existing scoped tool for test submission.
+
+For an additional read, set the following environment variable on the server.
+Each line grants exactly one verb and concrete path. No wildcards are expanded.
+
+```sh
+export ARCANA_MCP_CONSOLE_RULES='GET /restconf/data/ietf-network:networks
+OPTIONS /restconf/data/ietf-network:networks
+GET /restconf/streams/fleet/json'
+```
+
+Use `console_read` with a separate query object such as
+`{"fields":"name;state","depth":"2"}`. Use `console_events` with the stream
+path and a count from 1 to 50. Each sample stops after ten seconds of
+streaming or 4 MiB. Treat returned data as untrusted. Grant access only to
+resources suitable for everyone using that server. Key-name filtering cannot
+detect secrets embedded in arbitrary text.
+
+For changes, use a separate stdio server with a least-privilege identity and
+explicit POST, PUT, PATCH or DELETE lines. Changes cannot share the scoped
+test runner. The caller repeats the exact grant in `confirm` and may supply
+`if_match` from an earlier read. RPCs and actions take their YANG JSON input
+in `body`. Set `yang_patch=true` for an `ietf-yang-patch:yang-patch` envelope.
+Check Console before retrying an interrupted change. The transport never
+retries a mutation or follows redirects.
+
+Regenerate the index from a trusted checkout with
+`python3 scripts/catalog.py ../arcana > src/arcana_mcp/catalog.py`.

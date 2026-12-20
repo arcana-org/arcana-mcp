@@ -271,6 +271,9 @@ class ServerTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(
                 {tool.name for tool in tools},
                 {
+                    "console_catalog",
+                    "console_read",
+                    "console_events",
                     "list_hosts",
                     "get_host_capabilities",
                     "list_monitors",

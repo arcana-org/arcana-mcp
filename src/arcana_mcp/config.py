@@ -7,6 +7,8 @@ from pathlib import Path
 from typing import Literal
 from urllib.parse import urlsplit
 
+from . import console
+
 Transport = Literal["stdio", "streamable-http"]
 
 
@@ -55,6 +57,7 @@ class Settings:
     enable_test_runs: bool = False
     write_host: str = ""
     write_jail: str = ""
+    console_rules: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
         _https_url(self.base_url, "ARCANA_BASE_URL")
@@ -70,6 +73,18 @@ class Settings:
             raise ConfigError(
                 "Supply both ARCANA_MCP_WRITE_HOST and ARCANA_MCP_WRITE_JAIL"
             )
+        for rule in self.console_rules:
+            method, _, path = rule.partition(" ")
+            try:
+                handler, methods = console.route(path)
+            except console.ArcanaError:
+                raise ConfigError("Invalid ARCANA_MCP_CONSOLE_RULES path") from None
+            if method not in methods or console.restricted(path):
+                raise ConfigError("Unsupported Console grant")
+            if method not in ("GET", "OPTIONS") and (
+                self.transport != "stdio" or self.write_host or self.enable_test_runs
+            ):
+                raise ConfigError("Use a separate stdio deployment for Console changes")
         if self.transport == "streamable-http":
             _https_url(self.issuer, "ARCANA_MCP_ISSUER")
             _https_url(self.jwks_url, "ARCANA_MCP_JWKS_URL")
@@ -112,5 +127,9 @@ class Settings:
             resource_url=env.get("ARCANA_MCP_RESOURCE_URL", ""),
             enable_test_runs=enable == "true",
             write_host=env.get("ARCANA_MCP_WRITE_HOST", ""),
+            console_rules=tuple(
+                line.strip() for line in env.get("ARCANA_MCP_CONSOLE_RULES", "").splitlines()
+                if line.strip()
+            ),
             write_jail=env.get("ARCANA_MCP_WRITE_JAIL", ""),
         )

@@ -25,6 +25,7 @@ from starlette.middleware.base import BaseHTTPMiddleware
 from starlette.responses import JSONResponse
 from starlette.routing import Route
 
+from . import console
 from .client import ArcanaClient, ArcanaError
 from .config import ConfigError, Settings
 
@@ -199,6 +200,61 @@ def create_server(
                 return await getattr(client, method)(*args, **kwargs)
         except ArcanaError as error:
             raise ToolError(f"{error.code}: {error.message}") from None
+
+    rules = settings.console_rules
+
+    async def console_call(method, path, **options):
+        require_access()
+        try:
+            async with factory() as client:
+                return await console.request(client, rules, method, path, **options)
+        except ArcanaError as error:
+            raise ToolError(f"{error.code}: {error.message}") from None
+
+    @server.tool(annotations=read_only)
+    async def console_catalog(
+        search: Annotated[str, Field(max_length=128)] = "",
+        offset: Annotated[int, Field(ge=0)] = 0,
+        limit: Annotated[int, Field(ge=1, le=100)] = 25,
+    ) -> dict[str, Any]:
+        """Search Console route patterns and YANG operations. Check grants before calling."""
+        require_access()
+        return console.catalog(search, offset, limit, rules)
+
+    @server.tool(annotations=read_only)
+    async def console_read(
+        path: str = "/restconf",
+        method: Literal["GET", "OPTIONS"] = "GET",
+        query: dict[str, str] | None = None,
+        if_none_match: str | None = None,
+    ) -> dict[str, Any]:
+        """Read discovery, /yang/module@revision.json, or a granted RESTCONF resource."""
+        return await console_call(method, path, query=query, etag=if_none_match)
+
+    @server.tool(annotations=read_only)
+    async def console_events(
+        path: str, count: Annotated[int, Field(ge=1, le=50)] = 5,
+        query: dict[str, str] | None = None,
+    ) -> dict[str, Any]:
+        """Sample a granted JSON stream or subscription for up to ten seconds."""
+        return await console_call("GET", path, events=count, query=query)
+
+    if any(not rule.startswith(("GET ", "OPTIONS ")) for rule in rules):
+        @server.tool(annotations=submit)
+        async def console_change(
+            method: Literal["POST", "PUT", "PATCH", "DELETE"],
+            path: str,
+            confirm: str,
+            body: dict[str, Any] | None = None,
+            query: dict[str, str] | None = None,
+            if_match: str | None = None,
+            yang_patch: bool = False,
+        ) -> dict[str, Any]:
+            """Apply a granted change or RPC. Confirm with the exact 'METHOD /path' string."""
+            if confirm != f"{method} {path}":
+                raise ToolError("Confirm the exact method and path.")
+            return await console_call(method, path, query=query, etag=if_match,
+                                      body=body, yang_patch=yang_patch)
 
     @server.tool(annotations=read_only)
     async def list_hosts() -> dict[str, Any]:
