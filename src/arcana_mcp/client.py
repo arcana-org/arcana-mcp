@@ -121,6 +121,32 @@ def _job_id(value: Any) -> bool:
     )
 
 
+HOST_FACTS = (
+    "hostname", "sysname", "release", "machine", "osreldate", "kernel-version",
+    "ncpu", "physmem", "boot-time", "time", "securelevel",
+)
+STATS = (
+    "cpu", "load1", "load5", "load15", "memory-total", "memory-used",
+    "memory-inactive", "memory-free", "swap-total", "swap-used",
+)
+INVENTORY = {
+    "service": ("services", ("name", "enabled", "running", "pid", "path", "rcvar")),
+    "package": ("packages", ("name", "installed", "available", "automatic", "size", "origin")),
+    "pool": ("storage", ("name", "size", "alloc", "free", "frag", "cap", "health", "state", "scan-percent")),
+    "disk": ("storage", ("name", "size", "sectorsize", "descr", "scheme")),
+    "dataset": ("storage", ("name", "type", "used", "avail", "refer", "quota", "mounted", "mountpoint", "readonly")),
+    "snapshot": ("storage", ("name", "used", "refer", "creation")),
+    "mount": ("storage", ("from", "on", "type", "size", "used", "avail")),
+}
+
+
+def _scalars(row, fields):
+    selected = _select(row, fields)
+    if any(not isinstance(v, (str, int, float, bool)) for v in selected.values()):
+        raise _malformed()
+    return selected
+
+
 class ArcanaClient:
     def __init__(
         self,
@@ -272,6 +298,52 @@ class ArcanaClient:
                 raise _malformed()
             hosts.append(_select(row, ("id", "name")))
         return {"hosts": hosts}
+
+    async def get_host_stats(self, host_id: str) -> dict:
+        body = await self._request(
+            "GET", _host(host_id) + "/arcana-host:host",
+            fields=";".join(HOST_FACTS) + ";stats(" + ";".join(STATS) + ")",
+        )
+        host = _object(body.get("arcana-host:host"))
+        return {
+            "host_id": host_id, "host": _scalars(host, HOST_FACTS),
+            "stats": _scalars(_object(host.get("stats", {})), STATS),
+        }
+
+    async def inventory(self, host_id: str, kind: str, jail_name: str | None = None,
+                        search: str = "", offset: int = 0, limit: int = 50) -> dict:
+        if kind not in INVENTORY or not 1 <= limit <= 256 or offset < 0 or len(search) > 256:
+            raise _invalid("Invalid inventory selection or page.")
+        module, fields = INVENTORY[kind]
+        base = _host(host_id)
+        resource = f"arcana-{module}:{module}"
+        if jail_name is None:
+            body = await self._request(
+                "GET", f"{base}/{resource}", fields=f"{kind}({';'.join(fields)})"
+            )
+            data = _object(body.get(resource))
+        else:
+            if module == "storage":
+                raise _invalid("Storage is a host resource.")
+            jail = _jail(jail_name)
+            # An unnamed read lists jail entries without asking for rc.conf variables.
+            path = f"{base}/arcana-jails:jails/jail={jail}/{resource}/read"
+            body = await self._request("POST", path)
+            data = _object(body.get(f"arcana-{module}:output"))
+        key = "on" if kind == "mount" else "name"
+        matches = []
+        for row in _rows(data.get(kind, [])):
+            if not isinstance(row.get(key), str):
+                raise _malformed()
+            if search.casefold() in row[key].casefold():
+                matches.append(_scalars(row, fields))
+        matches.sort(key=lambda row: row[key])
+        end = offset + limit
+        return {
+            "host_id": host_id, "jail_name": jail_name, "kind": kind,
+            "items": matches[offset:end], "total": len(matches),
+            "next_offset": end if end < len(matches) else None,
+        }
 
     async def list_jails(self, host_id: str) -> dict:
         body = await self._request(

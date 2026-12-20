@@ -227,9 +227,11 @@ def create_server(
         method: Literal["GET", "OPTIONS"] = "GET",
         query: dict[str, str] | None = None,
         if_none_match: str | None = None,
+        with_origin: bool = False,
     ) -> dict[str, Any]:
         """Read discovery, /yang/module@revision.json, or a granted RESTCONF resource."""
-        return await console_call(method, path, query=query, etag=if_none_match)
+        return await console_call(method, path, query=query, etag=if_none_match,
+                                  with_origin=with_origin)
 
     @server.tool(annotations=read_only)
     async def console_events(
@@ -265,6 +267,40 @@ def create_server(
     async def get_host_capabilities(host_id: str) -> dict[str, Any]:
         """Read the agent version and capabilities for an inventoried host."""
         return await call("get_host_capabilities", host_id)
+
+    @server.tool(annotations=read_only)
+    async def get_host_stats(host_id: str) -> dict[str, Any]:
+        """Read FreeBSD version, hardware, boot time, CPU load, memory and swap."""
+        return await call("get_host_stats", host_id)
+
+    @server.tool(annotations=read_only)
+    async def list_services(
+        host_id: str, jail_name: str | None = None, search: str = "",
+        offset: Annotated[int, Field(ge=0)] = 0,
+        limit: Annotated[int, Field(ge=1, le=256)] = 50,
+    ) -> dict[str, Any]:
+        """List host or jail rc.d services by name, excluding configuration values."""
+        return await call("inventory", host_id, "service", jail_name=jail_name,
+                          search=search, offset=offset, limit=limit)
+
+    @server.tool(annotations=read_only)
+    async def list_packages(
+        host_id: str, jail_name: str | None = None, search: str = "",
+        offset: Annotated[int, Field(ge=0)] = 0,
+        limit: Annotated[int, Field(ge=1, le=256)] = 50,
+    ) -> dict[str, Any]:
+        """List installed packages by name on a host or jail without refreshing repositories."""
+        return await call("inventory", host_id, "package", jail_name=jail_name,
+                          search=search, offset=offset, limit=limit)
+
+    @server.tool(annotations=read_only)
+    async def list_storage(
+        host_id: str, kind: Literal["pool", "disk", "dataset", "snapshot", "mount"] = "pool",
+        search: str = "", offset: Annotated[int, Field(ge=0)] = 0,
+        limit: Annotated[int, Field(ge=1, le=256)] = 50,
+    ) -> dict[str, Any]:
+        """Read disk, ZFS and filesystem inventory by name or mount point."""
+        return await call("inventory", host_id, kind, search=search, offset=offset, limit=limit)
 
     @server.tool(annotations=read_only)
     async def list_jails(host_id: str) -> dict[str, Any]:

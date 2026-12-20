@@ -115,3 +115,17 @@ async def test_operation_names_are_empty_yang_leaves():
     async with client(lambda req: httpx.Response(200, json=data)) as c:
         result = await console.request(c, (), "GET", "/restconf/operations")
         assert result["data"] == data
+
+
+async def test_operational_with_origin_is_valueless():
+    path = "/restconf/ds/ietf-datastores:operational/arcana-fleet:fleet/host=a9/arcana-host:host"
+
+    def handle(req):
+        assert req.url.query == b"fields=hostname%3Brelease&with-origin"
+        return httpx.Response(200, json={"arcana-host:host": {}})
+
+    async with client(handle) as c:
+        await console.request(c, ("GET " + path,), "GET", path,
+                              query={"fields": "hostname;release"}, with_origin=True)
+        with pytest.raises(ArcanaError):
+            await console.request(c, (), "GET", "/restconf", with_origin=True)

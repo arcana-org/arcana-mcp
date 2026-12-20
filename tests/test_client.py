@@ -694,3 +694,61 @@ async def test_active_route_and_page():
         assert match["routes"][0]["destination"] == "192.0.2.0/24"
         result = await api.get_routes("a9", "qa.child", family="ipv4", fib=2, offset=5, limit=1)
         assert result["next_offset"] == 6 and result["truncated"]
+
+
+async def test_stats_filters_and_excludes_unrequested_fields():
+    def stats(request):
+        assert "stats(cpu;load1;" in request.url.params["fields"]
+        return httpx.Response(200, json={"arcana-host:host": {
+            "release": "15.0", "stats": {"memory-used": "1234", "extra": "private"},
+            "agent": {"extra": "private"},
+        }})
+    async with client([("GET", HOST + "/arcana-host:host", stats)]) as api:
+        assert await api.get_host_stats("a9") == {
+            "host_id": "a9", "host": {"release": "15.0"}, "stats": {"memory-used": "1234"},
+        }
+
+
+@pytest.mark.parametrize("kind", ["service", "package"])
+@pytest.mark.parametrize("jail", [None, "qa.child"])
+async def test_inventory_is_scoped_and_paginated(kind, jail):
+    module = "arcana-" + kind + "s"
+    path = (JAIL_PATH if jail else HOST) + f"/{module}:{kind}s"
+    def reply(request):
+        if jail:
+            assert not request.content
+            assert not request.url.query
+        else:
+            assert request.url.params["fields"].startswith(kind + "(name;")
+            assert "variable" not in request.url.params["fields"]
+        key = module + (":output" if jail else f":{kind}s")
+        return httpx.Response(200, json={key: {kind: [
+            {"name": "pkg2"}, {"name": "other"},
+            {"name": "pkg1", "variable": [{"value": "private"}]},
+        ]}})
+    req = ("POST", path + "/read", reply) if jail else ("GET", path, reply)
+    async with client([req, req]) as api:
+        page = await api.inventory("a9", kind, jail, "PKG", 0, 1)
+        assert page["items"] == [{"name": "pkg1"}]
+        assert page["total"] == 2
+        page = await api.inventory("a9", kind, jail, "PKG", page["next_offset"], 1)
+        assert page["items"] == [{"name": "pkg2"}]
+        assert page["next_offset"] is None
+
+
+@pytest.mark.parametrize("kind", ["pool", "disk", "dataset", "snapshot", "mount"])
+async def test_storage_projection(kind):
+    key = "on" if kind == "mount" else "name"
+    body = {"arcana-storage:storage": {kind: [{key: "disk", "keylocation": "private"}]}}
+    async with client([("GET", HOST + "/arcana-storage:storage", body)]) as api:
+        assert (await api.inventory("a9", kind))["items"] == [{key: "disk"}]
+        with pytest.raises(ArcanaError):
+            await api.inventory("a9", kind, "qa.child")
+
+
+async def test_inventory_refuses_bad_input_and_nested_values():
+    body = {"arcana-services:services": {"service": [{"name": "svc", "pid": {"extra": 1}}]}}
+    async with client([("GET", HOST + "/arcana-services:services", body)]) as api:
+        for opts in ({"jail_name": "../x"}, {"limit": 257}, {"offset": -1}, {}):
+            with pytest.raises(ArcanaError):
+                await api.inventory("a9", "service", **opts)

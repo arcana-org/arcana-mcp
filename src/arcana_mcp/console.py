@@ -3,7 +3,7 @@
 import asyncio
 import json
 import re
-from urllib.parse import unquote
+from urllib.parse import unquote, urlencode
 
 import httpx
 
@@ -16,7 +16,7 @@ DISCOVERY = {
     "/restconf/data/arcana-console:cluster",
     "/api/health", "/restconf", "/restconf/yang-library-version",
     "/restconf/operations", "/restconf/data/ietf-yang-library:yang-library",
-    "/restconf/data/ietf-yang-library:modules-state",
+    "/restconf/data/ietf-yang-schema-mount:schema-mounts",
     "/restconf/data/ietf-restconf-monitoring:restconf-state",
 }
 PRIVATE = re.compile(
@@ -120,7 +120,7 @@ async def sample(response, count):
 
 
 async def request(client, rules, method, path, query=None, body=None, etag=None,
-                  yang_patch=False, events=0):
+                  yang_patch=False, events=0, with_origin=False):
     handler, methods = route(path)
     write = method not in ("GET", "OPTIONS")
     public = method == "GET" and (path in DISCOVERY or handler == "api_yang_module")
@@ -131,6 +131,14 @@ async def request(client, rules, method, path, query=None, body=None, etag=None,
         raise invalid()
     if query and (set(query) - QUERY or len(str(query)) > 4096 or sensitive(query)):
         raise invalid()
+    if with_origin and (method != "GET" or not path.startswith(
+            "/restconf/ds/ietf-datastores:operational/")):
+        raise invalid()
+    # The Console distinguishes a valueless flag from with-origin=.
+    params = urlencode(query or {})
+    if with_origin:
+        params = (params + "&" if params else "") + "with-origin"
+    url = client._base + path + ("?" + params if params else "")
     if etag and not re.fullmatch(r'(?:W/)?"[!#-~]{1,256}"|\*', etag):
         raise invalid()
     headers = {"Accept": "text/event-stream" if events else MEDIA_TYPE + ", application/json"}
@@ -144,7 +152,7 @@ async def request(client, rules, method, path, query=None, body=None, etag=None,
         headers["Content-Type"] = "application/yang-patch+json" if yang_patch else MEDIA_TYPE
     try:
         async with asyncio.timeout(30):
-            async with client._http.stream(method, client._base + path, params=query,
+            async with client._http.stream(method, url,
                                            headers=headers, json=body) as response:
                 status = response.status_code
                 if status not in (200, 201, 202, 204, 304):

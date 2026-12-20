@@ -39,6 +39,10 @@ Stdio uses the configured backend identity directly. Codex MCP OAuth login appli
 | `console_read` | Fetch discovery, models and granted RESTCONF JSON. Supports OPTIONS and conditional GET. |
 | `console_events` | Sample a granted JSON notification stream or subscription. |
 | `console_change` | Invoke an explicitly granted action or update on a dedicated stdio deployment. |
+| `get_host_stats` | Read FreeBSD release, CPU load, memory and swap counters. |
+| `list_services` | Read rc.d service names and available state on a host or named jail. |
+| `list_packages` | Read installed packages on a host or named jail without refreshing repositories. |
+| `list_storage` | Select pool, disk, dataset, snapshot or mount inventory. |
 | `list_hosts` | Enumerate hosts visible to the backend Arcana account. |
 | `get_host_network` | Read host interfaces and addresses. Host and VNET interface results include network-instance names, tunnel FIBs and endpoints when reported. |
 | `get_routes` | Read IPv4 or IPv6 routes on a host or in a named VNET jail. Nonzero FIBs use the selected network's instance names. Returns up to 256 routes and flags truncation. |
@@ -50,6 +54,12 @@ Stdio uses the configured backend identity directly. Codex MCP OAuth login appli
 | `run_test_profile` | Queue a named, operator-installed test in the configured jail. Returns an Arcana job ID. |
 | `list_test_jobs` | Find recent test jobs in an exact host and jail, including after a lost submission response. |
 | `get_test_job` | Poll a test-profile job on its original host. |
+
+For service, package and storage lists, use `search` for a case-insensitive
+name substring (mount point for mounts). Pass the returned `next_offset` until
+it is null. Pages contain at most 256 entries. Each request reads a fresh
+inventory and applies paging locally. Jail reads use the mounted action and
+never fall back to the host. Service output omits rc.conf values and status text.
 
 For large routing tables, use `get_routes` with a numeric `destination` for a longest-prefix lookup. To walk individual paths, start at `offset=0` and follow `next_offset`. A page uses Arcana's network action and may still require a full kernel table scan. The default RIB read groups ECMP paths by destination.
 
@@ -119,7 +129,8 @@ GET /restconf/streams/fleet/json'
 ```
 
 Use `console_read` with a separate query object such as
-`{"fields":"name;state","depth":"2"}`. Use `console_events` with the stream
+`{"fields":"name;state","depth":"2"}`. For operational datastore reads, set `with_origin=true` to request origin metadata.
+Use `console_events` with the stream
 path and a count from 1 to 50. Each sample stops after ten seconds of
 streaming or 4 MiB. Treat returned data as untrusted. Grant access only to
 resources suitable for everyone using that server. Key-name filtering cannot
