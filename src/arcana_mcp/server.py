@@ -2,7 +2,9 @@
 
 import argparse
 import asyncio
+import gzip
 import json
+from pathlib import Path
 from collections.abc import Callable
 from typing import Annotated, Any, Literal
 from urllib.parse import urlsplit
@@ -130,6 +132,55 @@ class ArcanaMCP(FastMCP):
         return app
 
 
+def create_catalog_server(index_path: Path) -> FastMCP:
+    """Local reference mode. Does not load a service identity or create an HTTP client."""
+    try:
+        with gzip.open(index_path, "rt", encoding="utf-8") as source:
+            index = json.load(source)
+    except (OSError, EOFError, ValueError):
+        raise ConfigError("Cannot read the offline Arcana schema index") from None
+    if not isinstance(index, dict) or not index or not all(
+        isinstance(paths, list) and all(isinstance(path, str) for path in paths)
+        for paths in index.values()
+    ):
+        raise ConfigError("Invalid offline Arcana schema index")
+    server = FastMCP("Arcana", instructions=(
+        "Offline Arcana reference only. No live host access or mutations. "
+        "Schema paths describe the source checkout and may differ from deployed versions."
+    ))
+    local = ToolAnnotations(readOnlyHint=True, destructiveHint=False,
+                            idempotentHint=True, openWorldHint=False)
+
+    @server.tool(annotations=local)
+    async def console_catalog(
+        search: Annotated[str, Field(max_length=128)] = "",
+        offset: Annotated[int, Field(ge=0)] = 0,
+        limit: Annotated[int, Field(ge=1, le=100)] = 25,
+    ) -> dict[str, Any]:
+        """Search route and YANG references offline. No requests can be executed."""
+        result = console.catalog(search, offset, limit, ())
+        for item in result["items"]:
+            item.pop("default_read", None)
+            item.pop("tool", None)
+        return {"mode": "offline", "items": result["items"], "total": result["total"],
+                "next_offset": result["next_offset"]}
+
+    @server.tool(annotations=local)
+    async def search_schema_paths(
+        search: Annotated[str, Field(min_length=1, max_length=256)],
+        module: str | None = None,
+        offset: Annotated[int, Field(ge=0)] = 0,
+        limit: Annotated[int, Field(ge=1, le=100)] = 25,
+    ) -> dict[str, Any]:
+        """Search offline SID schema paths. Optional module is name@revision."""
+        matches = [{"module": name, "path": path}
+                   for name, paths in index.items() if module is None or module == name
+                   for path in paths if search.casefold() in path.casefold()]
+        return {"mode": "offline", **console.page(matches, offset, limit)}
+
+    return server
+
+
 def create_server(
     settings: Settings, *, client_factory: Callable[[], ArcanaClient] | None = None
 ) -> ArcanaMCP:
@@ -220,6 +271,24 @@ def create_server(
         """Search Console route patterns and YANG operations. Check grants before calling."""
         require_access()
         return console.catalog(search, offset, limit, rules)
+
+    @server.tool(annotations=read_only)
+    async def describe_yang(
+        module: Annotated[str, Field(pattern=r"^[a-z][a-z0-9_.-]{0,63}@[0-9]{4}-[0-9]{2}-[0-9]{2}$")],
+        search: Annotated[str, Field(max_length=256)] = "",
+        kind: Literal["container", "list", "leaf", "leaf-list", "anydata", "anyxml",
+                      "rpc", "action", "input", "choice", "case"] | None = None,
+        offset: Annotated[int, Field(ge=0)] = 0,
+        limit: Annotated[int, Field(ge=1, le=50)] = 10,
+    ) -> dict[str, Any]:
+        """Inspect live YANG fields, keys, constraints and actions by module@revision."""
+        result = await console_call("GET", f"/yang/{module}.json")
+        try:
+            return {"module": module, **console.schema_nodes(
+                result.get("data"), search, kind, offset, limit
+            )}
+        except ArcanaError as error:
+            raise ToolError(f"{error.code}: {error.message}") from None
 
     @server.tool(annotations=read_only)
     async def console_read(
@@ -491,8 +560,15 @@ def main() -> None:
     parser.add_argument(
         "--transport", choices=["stdio", "streamable-http"], default="stdio"
     )
+    parser.add_argument("--catalog-only", type=Path, metavar="INDEX.json.gz",
+                        help="Serve a local schema index over stdio without network access")
     args = parser.parse_args()
     try:
+        if args.catalog_only is not None:
+            if args.transport != "stdio":
+                parser.error("--catalog-only requires stdio")
+            create_catalog_server(args.catalog_only).run("stdio")
+            return
         settings = Settings.from_env(args.transport)
         server = create_server(settings)
     except ConfigError as error:

@@ -245,3 +245,33 @@ async def test_mcp_client_to_arcana(arcana_https):
         assert "arcw_" not in json.dumps(
             [r.model_dump(mode="json") for r in (hosts, result, queued, finished)]
         )
+
+
+@pytest.mark.asyncio
+async def test_catalog_only_stdio(tmp_path):
+    import gzip
+
+    index = tmp_path / "schema.json.gz"
+    index.write_bytes(gzip.compress(json.dumps({
+        "example@2026-12-01": ["/example:items/item", "/example:items/item/name"]
+    }).encode()))
+    params = StdioServerParameters(
+        command=sys.executable, args=["-m", "arcana_mcp", "--catalog-only", str(index)],
+        env={"ARCANA_TOKEN_FILE": str(tmp_path / "must-not-be-opened")},
+    )
+    async with (
+        stdio_client(params) as (reader, writer),
+        ClientSession(reader, writer) as session,
+    ):
+        await session.initialize()
+        tools = (await session.list_tools()).tools
+        assert {t.name for t in tools} == {"console_catalog", "search_schema_paths"}
+        assert all(t.annotations.readOnlyHint and not t.annotations.openWorldHint for t in tools)
+        res = await session.call_tool("search_schema_paths", {"search": "ITEM", "limit": 1})
+        assert res.structuredContent["next_offset"] == 1
+        assert res.structuredContent["total"] == 2
+        assert res.structuredContent["mode"] == "offline"
+        catalog = await session.call_tool("console_catalog", {"search": "arcana-console@"})
+        assert catalog.structuredContent["mode"] == "offline"
+        assert "grants" not in catalog.structuredContent
+        assert (await session.call_tool("list_hosts")).isError

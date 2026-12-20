@@ -276,6 +276,7 @@ class ServerTests(unittest.IsolatedAsyncioTestCase):
                     "list_services",
                     "list_packages",
                     "list_storage",
+                    "describe_yang",
                     "console_catalog",
                     "console_read",
                     "console_events",

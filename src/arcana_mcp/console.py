@@ -7,7 +7,7 @@ from urllib.parse import unquote, urlencode
 
 import httpx
 
-from .catalog import OPERATIONS, ROUTES
+from .catalog import MODULES, OPERATIONS, ROUTES
 from .client import ArcanaError, MAX_RESPONSE, MEDIA_TYPE
 
 DISCOVERY = {
@@ -90,8 +90,9 @@ def catalog(search, offset, limit, rules):
             row["tool"] = "console_events"
         rows.append(row)
     rows.extend({"operation": op, "model": f"/yang/{module}.json"} for op, module in OPERATIONS)
+    rows.extend({"module": name, "model": f"/yang/{name}.json"} for name in MODULES)
     matches = [r for r in rows if search.casefold() in str(r).casefold()]
-    return {"total": len(matches), "items": matches[offset:offset + limit],
+    return {**page(matches, offset, limit),
             "discovery": sorted(DISCOVERY), "grants": list(rules)}
 
 
@@ -250,3 +251,36 @@ async def subscribe(client, rules, path, inputs, count):
     # Do not follow a URI from the response or retain this grant after the call.
     target = f"/restconf/subscriptions/{number}"
     return await request(client, ("GET " + target,), "GET", target, events=count)
+
+
+def schema_nodes(document, search, kind, offset, limit):
+    """Page the node tree returned by Arcana's ymodule.c, including augments."""
+    def walk(nodes, target=None):
+        if not isinstance(nodes, list):
+            raise ArcanaError("invalid_response", "Expected a list of schema nodes.")
+        for node in nodes:
+            if not isinstance(node, dict) or not isinstance(node.get("path"), str):
+                raise ArcanaError("invalid_response", "Invalid schema node.")
+            if (not kind or node.get("kind") == kind) and search.casefold() in node["path"].casefold():
+                item = {k: v for k, v in node.items() if k not in ("children", "cases")}
+                if target:
+                    item["augment_target"] = target
+                yield item
+            for field in ("children", "cases"):
+                if field in node:
+                    yield from walk(node[field], target)
+
+    if not isinstance(document, dict) or not isinstance(document.get("augments", []), list):
+        raise ArcanaError("invalid_response", "Invalid YANG model.")
+    items = list(walk(document.get("nodes")))
+    for augment in document.get("augments", []):
+        if not isinstance(augment, dict) or not isinstance(augment.get("target"), str):
+            raise ArcanaError("invalid_response", "Invalid YANG augment.")
+        items.extend(walk(augment.get("nodes"), augment["target"]))
+    return page(items, offset, limit)
+
+
+def page(items, offset, limit):
+    end = offset + limit
+    return {"items": items[offset:end], "total": len(items),
+            "next_offset": end if end < len(items) else None}

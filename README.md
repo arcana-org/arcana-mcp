@@ -36,6 +36,7 @@ Stdio uses the configured backend identity directly. Codex MCP OAuth login appli
 | `list_monitors` | Read existing monitors on the host alone or in one named jail. Scope is local, remote or unknown. Returns the newest 0–20 samples per monitor in chronological order. |
 | `list_jobs` | Read non-test job metadata for the host alone or one named jail, newest first. Filter by decimal job ID or state. For `unconfirmed` jobs, `confirm-by` is the rollback deadline in Epoch seconds. |
 | `console_catalog` | Search route patterns, methods, operation names and versioned YANG form paths. |
+| `describe_yang` | Search live YANG nodes, actions, keys and constraints by module revision, kind and path. |
 | `console_read` | Fetch discovery, models and granted RESTCONF JSON. Supports OPTIONS and conditional GET. |
 | `console_events` | Sample a granted JSON notification stream or subscription. |
 | `get_console_host_state` | Inspect a host's watch, retained notifications or pending commit. |
@@ -170,3 +171,26 @@ For operational YANG Push use the Console's `ietf-yang-push:datastore` and
 periodic or on-change input instead. The adapter consumes the returned
 subscription number once on the configured origin. It ignores the returned
 URI and discards the temporary GET grant when the sample ends.
+
+## Schema discovery and offline installations
+
+Search `console_catalog` for a module name, then pass its versioned name to
+`describe_yang`, for example `module="arcana-services@2026-10-14"` and
+`kind="action"`. Search a path to inspect inputs, list keys or field types.
+The index describes the source checkout. The live server decides which
+revisions it can serve and which operations an identity can use.
+
+A workstation without an Arcana identity can run a local reference server.
+Generate the compressed index from a trusted Arcana source tree.
+
+```sh
+python3 scripts/schema_index.py ../arcana /absolute/path/schema.json.gz
+arcana-mcp --catalog-only /absolute/path/schema.json.gz
+```
+
+For Codex, put `args = ["--catalog-only", "/absolute/path/schema.json.gz"]`
+under the Arcana stdio server entry. This mode exposes only `console_catalog`
+and `search_schema_paths`. It ignores Arcana environment credentials and
+makes no network requests. SID paths describe schemas, not instantiated
+resources. To switch to live access, remove those arguments and supply the
+machine's own URL and token file as described above.

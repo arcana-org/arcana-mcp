@@ -17,7 +17,7 @@ def client(handler):
 def test_catalog():
     assert len(console.ROUTES) == 84
     assert console.catalog("job-confirm", 0, 1, ())["items"][0]["model"].endswith(".json")
-    assert console.catalog("", 0, 5, ())["total"] == 84 + len(console.OPERATIONS)
+    assert console.catalog("", 0, 5, ())["total"] == 84 + len(console.OPERATIONS) + len(console.MODULES)
     assert console.route(RESOURCE)[0] == "api_sdwan"
     assert console.route("/restconf/ds/ietf-datastores:running")[0] == "api_restconf_ds"
 
@@ -209,3 +209,29 @@ async def test_subscription_rejects_invalid_ids(number):
     async with client(response) as c:
         with pytest.raises(ArcanaError, match="Invalid subscription"):
             await console.subscribe(c, ("POST " + SUB,), SUB, {"stream": "NETCONF"}, 1)
+
+
+def test_schema_traversal():
+    action = {"path": "/a:list/reload", "kind": "action"}
+    leaf = {"path": "/a:list/(select)/(case)/name", "kind": "leaf", "mandatory": True}
+    doc = {
+        "nodes": [{"path": "/a:list", "kind": "list", "keys": ["name"], "children": [
+            {"path": "/a:list/(select)", "kind": "choice", "cases": [
+                {"path": "/a:list/(select)/(case)", "kind": "case", "children": [leaf]},
+            ]},
+        ]}],
+        "augments": [{"target": "/a:list", "nodes": [action]}],
+    }
+    result = console.schema_nodes(doc, "", None, 0, 1)
+    assert result["total"] == 5 and result["next_offset"] == 1
+    assert result["items"] == [{"path": "/a:list", "kind": "list", "keys": ["name"]}]
+    assert console.schema_nodes(doc, "NAME", "leaf", 0, 5)["items"] == [leaf]
+    assert console.schema_nodes(doc, "", "action", 0, 5)["items"] == [
+        {**action, "augment_target": "/a:list"}
+    ]
+
+
+@pytest.mark.parametrize("doc", [None, {}, {"nodes": [1]}, {"nodes": [], "augments": [None]}])
+def test_schema_rejects_malformed_nodes(doc):
+    with pytest.raises(ArcanaError):
+        console.schema_nodes(doc, "", None, 0, 1)
