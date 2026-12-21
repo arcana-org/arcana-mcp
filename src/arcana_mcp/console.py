@@ -1,4 +1,4 @@
-"""Bounded access to explicitly exposed Console resources."""
+"""Bounded access to Console resources under the adapter policy."""
 
 import asyncio
 import json
@@ -7,9 +7,17 @@ from urllib.parse import unquote, urlencode
 
 import httpx
 
-from .catalog import MODULES, NODES, OPERATIONS, ROUTES
-from .client import ArcanaError, MAX_RESPONSE, MEDIA_TYPE
+from .catalog import JOB_FIELDS, JOB_KINDS, MODULES, NODES, OPERATIONS, ROUTES
+from .client import ArcanaError, MAX_RESPONSE, MEDIA_TYPE, TEST_FEATURE
 
+READ_METHODS = ("GET", "OPTIONS")
+ACTION_PREFIXES = ("/restconf/data/", "/restconf/operations/",
+                   "/restconf/ds/ietf-datastores:operational/")
+ACTION_GRANT_PREFIXES = tuple("POST " + prefix for prefix in ACTION_PREFIXES)
+RESTCONF_EDIT_HANDLERS = {
+    "api_restconf_data", "api_restconf_ds", "api_restconf_operations", "api_l3nm"
+}
+ERROR_TAG = re.compile(r"[a-zA-Z][a-zA-Z0-9_-]{0,63}")
 DISCOVERY = {
     "/restconf/data/arcana-console:plugins",
     "/restconf/data/arcana-console:update",
@@ -41,8 +49,15 @@ HANDLER_QUERY = {
 }
 HOST_READS = {"api_watch", "api_pending_commit", "api_notifications"}
 SUBSCRIPTION = re.compile(
-    r"/restconf/data/arcana-fleet:fleet(?:/host=[0-9a-f]{1,15})?/"
+    r"/restconf/data/arcana-fleet:fleet(?:/host=[0-9a-f]{1,8})?/"
     r"ietf-subscribed-notifications:establish-subscription"
+)
+NATIVE_JOB_RPC = re.compile(
+    r"/restconf/data/arcana-fleet:fleet/host=[0-9a-f]{1,8}/arcana-jobs:(submit|dry-run)"
+)
+MOUNTED_JOB_ACTION = re.compile(
+    r"/arcana-jobs:jobs/(?:arcana-jobs:)?job=[^/]+/"
+    r"(?:arcana-jobs:)?(?:read|confirm|cancel)(?:=[^/]*)?$"
 )
 STREAMS = {"api_restconf_stream", "api_restconf_subscription",
            "api_restconf_fleet_stream", "api_restconf_page_stream"}
@@ -52,7 +67,7 @@ def invalid():
     return ArcanaError("invalid_argument", "Invalid Console request or resource path.")
 
 
-def route(path):
+def route(path, method=None):
     if (len(path) > 2048 or not re.fullmatch(r"/[a-zA-Z0-9_~.,:@=+%-]+(?:/[a-zA-Z0-9_~.,:@=+%-]+)*", path)
             or re.search(r"%(?![0-9a-fA-F]{2})", path)):
         raise invalid()
@@ -65,9 +80,15 @@ def route(path):
             or re.search(r"%[0-7][0-9a-fA-F]", path.replace("%20", ""))
             or re.search(r"[\\%?#\x00-\x1f\x7f]", decoded)):
         raise invalid()
+    known = False
     for pattern, handler, methods in ROUTES:
-        if (re.fullmatch(pattern, path) if pattern.startswith("^") else path == pattern):
+        if not (re.fullmatch(pattern, path) if pattern.startswith("^") else path == pattern):
+            continue
+        if method is None or method in methods:
             return handler, methods
+        known = True
+    if known:
+        raise ArcanaError("restricted", "This method and path are not enabled.")
     raise invalid()
 
 
@@ -76,15 +97,17 @@ def restricted(path, method=None):
         r"/restconf/data/arcana-console:hosts/host=[0-9a-f]{1,16}/configuration", path
     ):
         return False
-    return bool(PRIVATE.search(unquote(path)) or re.search(
-        r"arcana-jobs:submit|/api/(?!health$)|^/plugins/|/(shared-)?store$|"
-        r"arcana-console:(settings|users|ca)(/|$)|/(export-)?configuration$", unquote(path)
+    decoded = unquote(path)
+    return bool(PRIVATE.search(decoded) or re.search(
+        r"(?:arcana-jobs:|/restconf/operations/)(?:job-)?(?:submit|dry-run)(?:/|=|$)|"
+        r"/api/(?!health$)|^/plugins/|/(shared-)?store$|"
+        r"arcana-console:(settings|users|ca)(/|$)|/(export-)?configuration$", decoded
     ))
 
 
 def action_body(path, inputs):
     """Match the Console UI's module_of(), excluding namespaces in list keys."""
-    if not path.startswith(("/restconf/data/", "/restconf/operations/")):
+    if not path.startswith(ACTION_PREFIXES):
         raise invalid()
     for component in reversed(path.split("/")):
         node = component.partition("=")[0]
@@ -96,16 +119,26 @@ def action_body(path, inputs):
     raise invalid()
 
 
+def default_read(path, handler):
+    return path in DISCOVERY or handler == "api_yang_module" or handler in HOST_READS
+
+
 def catalog(search, offset, limit, rules):
     rows = []
     for pattern, handler, methods in ROUTES:
-        row = {"path": pattern, "handler": handler, "methods": methods}
+        row = {
+            "path": pattern, "handler": handler, "methods": methods,
+            "method_access": {method: "read" if method in READ_METHODS else "write"
+                              for method in methods},
+        }
         if handler in HANDLER_QUERY:
             row["query"] = sorted(HANDLER_QUERY[handler])
-        if handler in HOST_READS and "GET" in methods:
+        if "GET" in methods and default_read(pattern, handler):
             row["default_read"] = True
         if handler in STREAMS:
             row["tool"] = "console_events"
+        if handler in RESTCONF_EDIT_HANDLERS:
+            row["write_query"] = ["arcana-accept"]
         rows.append(row)
     for path, exact, read, write, tenant, access in NODES:
         rows.append({"node": path, "exact": exact, "read_role": read,
@@ -114,18 +147,38 @@ def catalog(search, offset, limit, rules):
                      "adapter_restricted": restricted(path)})
     rows.extend({"operation": op, "model": f"/yang/{module}.json"} for op, module in OPERATIONS)
     rows.extend({"module": name, "model": f"/yang/{name}.json"} for name in MODULES)
+    for spec in JOB_KINDS:
+        item = {
+            "job_kind": spec["kind"],
+            "title": spec["title"],
+            "workflow_fields": {"needs": spec["needs"], "uses": spec["uses"]},
+            "workflow_values": spec["values"],
+            "destructive_when": spec["destroys"],
+        }
+        if "host" in spec:
+            item["host"] = spec["host"]
+        rows.append(item)
+    for spec in JOB_FIELDS:
+        field = spec["field"]
+        rows.append({"workflow_field": field, "change_field": field.replace("_", "-"),
+                     **{key: value for key, value in spec.items() if key != "field"}})
     matches = [r for r in rows if search.casefold() in str(r).casefold()]
     return {**page(matches, offset, limit),
-            "discovery": sorted(DISCOVERY), "grants": list(rules)}
+            "discovery": sorted(DISCOVERY),
+            "grants": list(rules) if rules is not None else None}
 
 
-def sensitive(value):
+def sensitive(value, *, request_body=False):
     if isinstance(value, dict):
         # RESTCONF advertises RPC names as YANG empty leaves ([null]).
-        return any((PRIVATE.search(k) and v != [None]) or sensitive(v)
-                   for k, v in value.items())
+        return any(
+            (PRIVATE.search(key) and item != [None])
+            or (request_body and key.rpartition(":")[2] == "kind" and item == TEST_FEATURE)
+            or sensitive(item, request_body=request_body)
+            for key, item in value.items()
+        )
     if isinstance(value, list):
-        return any(map(sensitive, value))
+        return any(sensitive(item, request_body=request_body) for item in value)
     return isinstance(value, str) and ("PRIVATE KEY-----" in value or "Bearer " in value)
 
 
@@ -152,11 +205,17 @@ def configuration_inventory(value):
     return {key: result}
 
 
-def decode(data, *, inventory=False):
+def decode(data, *, inventory=False, subscription=False):
     try:
         value = json.loads(data)
         if inventory:
             value = configuration_inventory(value)
+        if subscription and isinstance(value, dict) and type(value.get("token")) is bool:
+            state = value.pop("token")
+            if sensitive(value):
+                raise ArcanaError("restricted", "Sensitive response withheld.")
+            value["token_configured"] = state
+            return value
         if sensitive(value):
             raise ArcanaError("restricted", "Sensitive response withheld.")
         return value
@@ -201,18 +260,51 @@ async def sample(response, count):
     return {"events": events, "timed_out": False}
 
 
+def valid_error_tag(tag):
+    return isinstance(tag, str) and ERROR_TAG.fullmatch(tag) and not PRIVATE.search(tag)
+
+
+async def refusal_tags(response):
+    media = response.headers.get("content-type", "").partition(";")[0].strip()
+    if media not in (MEDIA_TYPE, "application/json"):
+        return []
+    data = bytearray()
+    try:
+        async with asyncio.timeout(1):
+            async for chunk in response.aiter_bytes():
+                if len(data) + len(chunk) > 16 * 1024:
+                    return []
+                data.extend(chunk)
+        document = json.loads(data)
+    except (ValueError, RecursionError, TimeoutError, httpx.RequestError):
+        return []
+    container = document.get("ietf-restconf:errors") if isinstance(document, dict) else None
+    entries = container.get("error") if isinstance(container, dict) else None
+    if not isinstance(entries, list):
+        return []
+    return list(dict.fromkeys(
+        row[key] for row in entries[:8] if isinstance(row, dict)
+        for key in ("error-tag", "error-app-tag") if valid_error_tag(row.get(key))
+    ))
+
+
 async def request(client, rules, method, path, query=None, body=None, etag=None,
-                  yang_patch=False, events=0, with_origin=False, last_event_id=None):
-    handler, methods = route(path)
-    write = method not in ("GET", "OPTIONS")
-    public = method == "GET" and (path in DISCOVERY or handler == "api_yang_module"
-                                 or handler in HOST_READS)
-    if (method not in methods or restricted(path, method)
-            or not (public or f"{method} {path}" in rules)):
+                  yang_patch=False, events=0, with_origin=False, last_event_id=None,
+                  *, job_rpc=False):
+    handler, _ = route(path, method)
+    write = method not in READ_METHODS
+    public = method == "GET" and default_read(path, handler)
+    if ((job_rpc and (method != "POST" or not NATIVE_JOB_RPC.fullmatch(path)))
+            or (not job_rpc and restricted(path, method))
+            or not (rules is None or public or f"{method} {path}" in rules)):
         raise ArcanaError("restricted", "This method and path are not enabled.")
+    if rules is None and method == "POST" and MOUNTED_JOB_ACTION.search(unquote(path)):
+        raise ArcanaError("restricted", "Use a typed tool for this mounted job action.")
     if bool(events) != (handler in STREAMS) or not 0 <= events <= 50:
         raise invalid()
     allowed = HANDLER_QUERY.get(handler, QUERY)
+    if write and handler in RESTCONF_EDIT_HANDLERS:
+        allowed = allowed | {"arcana-accept"}
     if query and (set(query) - allowed or len(str(query)) > 4096 or sensitive(query)):
         raise invalid()
     if handler == "api_notifications" and query and not re.fullmatch(r"[0-9]{1,20}", query["after"]):
@@ -221,7 +313,16 @@ async def request(client, rules, method, path, query=None, body=None, etag=None,
             "/restconf/ds/ietf-datastores:operational/")):
         raise invalid()
     # The Console distinguishes a valueless flag from with-origin=.
-    params = urlencode(query or {})
+    args = dict(query or {})
+    accept = args.pop("arcana-accept", None)
+    params = urlencode(args)
+    if accept is not None:
+        tags = accept.split(",")
+        if len(tags) > 8 or not all(map(valid_error_tag, tags)):
+            raise invalid()
+        # The RESTCONF parser uses literal commas in acknowledgements.
+        encoded = urlencode({"arcana-accept": accept}, safe=",")
+        params = f"{params}&{encoded}" if params else encoded
     if with_origin:
         params = (params + "&" if params else "") + "with-origin"
     url = client._base + path + ("?" + params if params else "")
@@ -243,7 +344,8 @@ async def request(client, rules, method, path, query=None, body=None, etag=None,
     if yang_patch and (method != "PATCH" or not body or "ietf-yang-patch:yang-patch" not in body):
         raise invalid()
     if body is not None:
-        if method not in ("POST", "PATCH", "PUT") or sensitive(body) or len(json.dumps(body)) > MAX_RESPONSE:
+        if (method not in ("POST", "PATCH", "PUT") or sensitive(body, request_body=True)
+                or len(json.dumps(body)) > MAX_RESPONSE):
             raise invalid()
         headers["Content-Type"] = "application/yang-patch+json" if yang_patch else MEDIA_TYPE
     try:
@@ -254,7 +356,9 @@ async def request(client, rules, method, path, query=None, body=None, etag=None,
                 if status not in (200, 201, 202, 204, 304):
                     if write and status >= 500:
                         raise ArcanaError("outcome_unknown", "Check Console before retrying.", status)
-                    raise ArcanaError("console_http_error", f"Console returned HTTP {status}.", status)
+                    tags = await refusal_tags(response) if write and 400 <= status < 500 else []
+                    details = f" ({', '.join(tags)})" if tags else ""
+                    raise ArcanaError("console_http_error", f"Console returned HTTP {status}{details}.", status)
                 result = {"status": status, "headers": {
                     k: response.headers[k] for k in ("allow", "accept-patch", "etag", "last-modified")
                     if k in response.headers}}
@@ -276,7 +380,8 @@ async def request(client, rules, method, path, query=None, body=None, etag=None,
                         return {**result, "data": {"restconf": "/restconf"}}
                     if events or not (media.endswith("+json") or media == "application/json"):
                         raise ArcanaError("invalid_response", "Expected Console JSON.")
-                    result["data"] = decode(data, inventory=handler == "api_config_export")
+                    result["data"] = decode(data, inventory=handler == "api_config_export",
+                                            subscription=handler == "api_subscription")
                 return result
     except (TimeoutError, httpx.RequestError):
         if write:

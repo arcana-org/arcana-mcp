@@ -4,8 +4,8 @@ import argparse
 import asyncio
 import gzip
 import json
+from collections.abc import Callable, Sequence
 from pathlib import Path
-from collections.abc import Callable
 from typing import Annotated, Any, Literal
 from urllib.parse import urlsplit
 
@@ -20,18 +20,19 @@ from mcp.server.auth.settings import AuthSettings
 from mcp.server.fastmcp import FastMCP
 from mcp.server.fastmcp.exceptions import ToolError
 from mcp.server.transport_security import TransportSecuritySettings
-from mcp.types import ToolAnnotations
-from pydantic import AnyHttpUrl, Field
+from mcp.types import ContentBlock, ToolAnnotations
+from pydantic import AnyHttpUrl, Field, ValidationError
 from starlette.applications import Starlette
 from starlette.middleware.base import BaseHTTPMiddleware
 from starlette.responses import JSONResponse
 from starlette.routing import Route
 
-from . import console
+from . import builder, console, jobs
 from .client import ArcanaClient, ArcanaError
 from .config import ConfigError, Settings
 
 READ_SCOPE = "arcana.read"
+WRITE_SCOPE = "arcana.write"
 RUN_SCOPE = "arcana.test.run"
 
 
@@ -41,6 +42,8 @@ class AccessTokenVerifier:
     def __init__(self, settings: Settings):
         self.issuer = settings.issuer
         self.resource = settings.resource_url
+        # Signature claims use the configured audience. The SDK uses a normalized URL.
+        self.sdk_resource = str(AnyHttpUrl(self.resource))
         self.keys = jwt.PyJWKClient(settings.jwks_url, timeout=5)
 
     async def verify_token(self, token: str) -> AccessToken | None:
@@ -72,7 +75,7 @@ class AccessTokenVerifier:
                 client_id=claims["client_id"],
                 scopes=scope.split(),
                 expires_at=int(claims["exp"]),
-                resource=self.resource,
+                resource=self.sdk_resource,
                 subject=claims["sub"],
             )
         except (jwt.PyJWTError, TypeError, ValueError, OverflowError, AttributeError):
@@ -82,6 +85,19 @@ class AccessTokenVerifier:
 class ArcanaMCP(FastMCP):
     deployment: Settings
 
+    async def call_tool(
+        self, name: str, arguments: dict[str, Any]
+    ) -> Sequence[ContentBlock] | dict[str, Any]:
+        try:
+            return await super().call_tool(name, arguments)
+        except ToolError as error:
+            # FastMCP includes the submitted value in Pydantic validation errors.
+            if (name.startswith("console_") or name == "get_console_host_state") and isinstance(
+                error.__cause__, ValidationError
+            ):
+                raise ToolError("Invalid Console tool arguments.") from None
+            raise
+
     def streamable_http_app(self) -> Starlette:
         auth = self.settings.auth
         if auth is None or auth.resource_server_url is None:
@@ -90,6 +106,12 @@ class ArcanaMCP(FastMCP):
         metadata_url = build_resource_metadata_url(auth.resource_server_url)
         path = urlsplit(str(metadata_url)).path
 
+        scopes = [READ_SCOPE]
+        if self.deployment.console_writes_enabled:
+            scopes.append(WRITE_SCOPE)
+        if self.deployment.test_runs_enabled:
+            scopes.append(RUN_SCOPE)
+
         # OAuth identifiers are compared as strings. The SDK's AnyHttpUrl
         # normalizes a bare-origin issuer by appending "/" during serialization.
         async def metadata(request):
@@ -97,9 +119,7 @@ class ArcanaMCP(FastMCP):
                 {
                     "resource": self.deployment.resource_url,
                     "authorization_servers": [self.deployment.issuer],
-                    "scopes_supported": [READ_SCOPE, RUN_SCOPE]
-                    if self.deployment.enable_test_runs
-                    else [READ_SCOPE],
+                    "scopes_supported": scopes,
                     "bearer_methods_supported": ["header"],
                 },
                 headers={"Cache-Control": "public, max-age=3600"},
@@ -111,13 +131,14 @@ class ArcanaMCP(FastMCP):
             r for r in app.router.routes if getattr(r, "path", None) != path
         ] + [route]
 
-        if self.deployment.enable_test_runs:
+        if len(scopes) > 1:
 
-            async def challenge_run_scope(request, call_next):
+            async def challenge_scope(request, call_next):
                 response = await call_next(request)
-                if getattr(request.state, "arcana_needs_run_scope", False):
+                missing = getattr(request.state, "arcana_missing_scope", None)
+                if missing is not None:
                     challenge = (
-                        f'Bearer error="insufficient_scope", scope="{READ_SCOPE} {RUN_SCOPE}", '
+                        f'Bearer error="insufficient_scope", scope="{READ_SCOPE} {missing}", '
                         f'resource_metadata="{metadata_url}"'
                     )
                     return JSONResponse(
@@ -127,7 +148,7 @@ class ArcanaMCP(FastMCP):
                     )
                 return response
 
-            app.add_middleware(BaseHTTPMiddleware, dispatch=challenge_run_scope)
+            app.add_middleware(BaseHTTPMiddleware, dispatch=challenge_scope)
 
         return app
 
@@ -191,6 +212,7 @@ def create_server(
             issuer_url=AnyHttpUrl(settings.issuer),
             resource_server_url=AnyHttpUrl(settings.resource_url),
             required_scopes=[READ_SCOPE],
+            validate_token_resource=True,
         )
         verifier = AccessTokenVerifier(settings)
         public = urlsplit(settings.resource_url)
@@ -200,7 +222,13 @@ def create_server(
         )
     server = ArcanaMCP(
         "Arcana",
-        instructions="Inspect the FreeBSD fleet and its jails. Test submission queues work in a jail.",
+        instructions=(
+            "Manage the FreeBSD fleet and its jails within the Arcana service identity's access. "
+            "Use console_catalog to discover the deployment policy, Console routes and job kinds. "
+            "Check the target and confirm the intended mutation. Prefer typed job tools for "
+            "preview, submission and job transitions. Inspect accepted jobs for their outcome. "
+            "Use run_test_profile for an administrator-defined jail test."
+        ),
         host=settings.bind_host,
         port=settings.port,
         auth=auth,
@@ -230,17 +258,26 @@ def create_server(
         openWorldHint=True,
     )
 
-    def require_access(*, submit_test: bool = False) -> None:
-        if settings.transport == "streamable-http":
-            token = get_access_token()
-            if token is None or READ_SCOPE not in token.scopes:
-                raise ToolError(f"Missing required scope {READ_SCOPE}")
-            if submit_test and RUN_SCOPE not in token.scopes:
-                # JSON transport waits for the tool result before sending HTTP headers.
+    def require_access(scope: str | None = None) -> None:
+        if auth is None:
+            return
+        token = get_access_token()
+        if token is None or READ_SCOPE not in token.scopes:
+            raise ToolError(f"Missing required scope {READ_SCOPE}")
+        if scope is not None and scope not in token.scopes:
+            # JSON transport waits for the tool result before sending HTTP headers.
+            try:
                 request = server.get_context().request_context.request
-                if request is not None:
-                    request.state.arcana_needs_run_scope = True
-                raise ToolError(f"Missing required scope {RUN_SCOPE}")
+            except ValueError:
+                request = None
+            if request is not None:
+                request.state.arcana_missing_scope = scope
+            raise ToolError(f"Missing required scope {scope}")
+
+    def scope_meta(scope: str) -> dict[str, Any] | None:
+        if auth is None:
+            return None
+        return {"securitySchemes": [{"type": "oauth2", "scopes": [READ_SCOPE, scope]}]}
 
     async def call(
         method: str, *args: str, **kwargs: str | int | None
@@ -252,15 +289,54 @@ def create_server(
         except ArcanaError as error:
             raise ToolError(f"{error.code}: {error.message}") from None
 
-    rules = settings.console_rules
+    rules = settings.console_grants
+    typed_jobs = settings.permission_mode == "all"
+    read_jobs = settings.permission_mode != "restricted"
 
     async def console_call(method, path, **options):
-        require_access()
+        require_access(None if method in console.READ_METHODS else WRITE_SCOPE)
         try:
             async with factory() as client:
                 return await console.request(client, rules, method, path, **options)
         except ArcanaError as error:
             raise ToolError(f"{error.code}: {error.message}") from None
+
+    def permissions() -> dict[str, Any]:
+        token = get_access_token() if auth is not None else None
+        read_scope = READ_SCOPE if auth else None
+        write_scope = WRITE_SCOPE if auth and settings.console_writes_enabled else None
+        run_scope = RUN_SCOPE if auth and settings.test_runs_enabled else None
+        return {
+            "permissions": settings.permission_mode,
+            "grants": None if rules is None else list(rules),
+            "console_writes_enabled": settings.console_writes_enabled,
+            "scopes": {"read": read_scope, "write": write_scope, "test_submission": run_scope},
+            "caller_scopes": [
+                scope for scope in (read_scope, write_scope, run_scope)
+                if scope is not None and token is not None and scope in token.scopes
+            ] if auth else None,
+            "jobs": {
+                "typed_tools": typed_jobs,
+                "read_tools": ["get_job"] if read_jobs else [],
+                "preview_tool": "preview_job" if typed_jobs else None,
+                "write_tools": ["submit_job", "confirm_job", "cancel_job", "rollback_job"]
+                if typed_jobs else [],
+                "preview_scope": write_scope if typed_jobs else None,
+                "withheld_change_kinds": sorted(jobs.WITHHELD_KINDS) if typed_jobs else [],
+                "withheld_change_fields": sorted(jobs.WITHHELD_FIELDS) if typed_jobs else [],
+            },
+            "test_submission": {
+                "enabled": settings.test_runs_enabled,
+                "host_id": settings.write_host or None,
+                "jail_name": settings.write_jail or None,
+            },
+        }
+
+    @server.resource("arcana://permissions", mime_type="application/json")
+    def permission_policy() -> str:
+        """Read the adapter's policy, exact grants, and effective OAuth scopes."""
+        require_access()
+        return json.dumps(permissions())
 
     @server.tool(annotations=read_only)
     async def console_catalog(
@@ -270,7 +346,11 @@ def create_server(
     ) -> dict[str, Any]:
         """Search Console route patterns and YANG operations. Check grants before calling."""
         require_access()
-        return console.catalog(search, offset, limit, rules)
+        result = console.catalog(search, offset, limit, rules)
+        for row in result["items"]:
+            if "job_kind" in row:
+                row["typed_job"] = {"enabled": typed_jobs, **jobs.job_policy(row["job_kind"])}
+        return {**result, **permissions()}
 
     @server.tool(annotations=read_only)
     async def describe_yang(
@@ -315,40 +395,46 @@ def create_server(
     @server.tool(annotations=read_only)
     async def get_console_host_state(
         host_id: Annotated[str, Field(pattern=r"^[0-9a-f]{1,16}$")],
-        view: Literal["watch", "notifications", "pending-commit"],
+        view: Literal["watch", "notifications", "pending-commit", "drift", "subscription"],
         after: Annotated[int, Field(ge=0, le=18446744073709551615)] | None = None,
     ) -> dict[str, Any]:
-        """Read watch statistics, pending commit or notification records after a cursor."""
+        """Read watch statistics, pending commit, drift, subscription state or notifications."""
         if after is not None and view != "notifications":
             raise ToolError("Only notification records use an after cursor.")
         path = f"/restconf/data/arcana-console:hosts/host={host_id}/{view}"
         query = {"after": str(after)} if after is not None else None
         return await console_call("GET", path, query=query)
 
-    if any(rule.startswith("POST ") and console.SUBSCRIPTION.fullmatch(rule[5:]) for rule in rules):
+    if typed_jobs or any(rule.startswith("POST ") and console.SUBSCRIPTION.fullmatch(rule[5:])
+                         for rule in rules or ()):
         @server.tool(annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=False,
-                                                 idempotentHint=False, openWorldHint=True))
+                                                 idempotentHint=False, openWorldHint=True),
+                     meta=scope_meta(WRITE_SCOPE))
         async def console_subscribe(
             path: str, inputs: dict[str, Any],
             count: Annotated[int, Field(ge=1, le=50)] = 5,
         ) -> dict[str, Any]:
-            """Establish and sample a granted NETCONF or operational YANG Push subscription."""
-            require_access()
+            """Establish and sample a permitted NETCONF or operational YANG Push subscription."""
+            require_access(WRITE_SCOPE)
             try:
                 async with factory() as client:
                     return await console.subscribe(client, rules, path, inputs, count)
             except ArcanaError as error:
                 raise ToolError(f"{error.code}: {error.message}") from None
 
-    if any(rule.startswith(("POST /restconf/data/", "POST /restconf/operations/"))
-           for rule in rules):
-        @server.tool(annotations=submit)
+    if typed_jobs or any(rule.startswith(console.ACTION_GRANT_PREFIXES)
+                         for rule in rules or ()):
+        @server.tool(annotations=submit, meta=scope_meta(WRITE_SCOPE))
         async def console_action(
             path: str, confirm: str, inputs: dict[str, Any] | None = None,
             query: dict[str, str] | None = None, if_match: str | None = None,
         ) -> dict[str, Any]:
-            """Invoke a granted YANG action or RPC. Supply unwrapped inputs and confirm 'POST /path'."""
-            if confirm != f"POST {path}" or confirm not in rules:
+            """Invoke an action or RPC with unwrapped inputs and exact POST confirmation.
+
+            Pass warning tags in query["arcana-accept"] to acknowledge them explicitly.
+            """
+            require_access(WRITE_SCOPE)
+            if confirm != f"POST {path}" or (rules is not None and confirm not in rules):
                 raise ToolError("Confirm the exact granted POST path.")
             try:
                 body = console.action_body(path, inputs)
@@ -356,8 +442,8 @@ def create_server(
                 raise ToolError(error.message) from None
             return await console_call("POST", path, body=body, query=query, etag=if_match)
 
-    if any(not rule.startswith(("GET ", "OPTIONS ")) for rule in rules):
-        @server.tool(annotations=submit)
+    if settings.console_writes_enabled:
+        @server.tool(annotations=submit, meta=scope_meta(WRITE_SCOPE))
         async def console_change(
             method: Literal["POST", "PUT", "PATCH", "DELETE"],
             path: str,
@@ -367,7 +453,11 @@ def create_server(
             if_match: str | None = None,
             yang_patch: bool = False,
         ) -> dict[str, Any]:
-            """Apply a granted change or RPC. Confirm with the exact 'METHOD /path' string."""
+            """Apply a change or RPC and confirm with the exact 'METHOD /path' string.
+
+            Pass warning tags in query["arcana-accept"] to acknowledge them explicitly.
+            """
+            require_access(WRITE_SCOPE)
             if confirm != f"{method} {path}":
                 raise ToolError("Confirm the exact method and path.")
             return await console_call(method, path, query=query, etag=if_match,
@@ -511,9 +601,9 @@ def create_server(
             "get_test_job", host_id, job_id, expected_jail=settings.write_jail or None
         )
 
-    if settings.enable_test_runs:
+    if settings.test_runs_enabled:
 
-        @server.tool(annotations=submit)
+        @server.tool(annotations=submit, meta=scope_meta(RUN_SCOPE))
         async def run_test_profile(
             host_id: str,
             jail_name: str,
@@ -522,9 +612,9 @@ def create_server(
             selection: Annotated[str, Field(max_length=255)] | None = None,
             parallelism: Annotated[int, Field(strict=True, ge=1, le=32)] | None = None,
         ) -> dict[str, Any]:
-            """Queue an administrator-defined test profile in the configured jail. Inspect the returned job separately."""
-            require_access(submit_test=True)
-            if (host_id, jail_name) != (settings.write_host, settings.write_jail):
+            """Queue an administrator-defined test profile in a named jail and return its job ID."""
+            require_access(RUN_SCOPE)
+            if settings.write_host and (host_id, jail_name) != (settings.write_host, settings.write_jail):
                 raise ToolError(
                     "Test submissions are restricted to the configured host and jail"
                 )
@@ -543,11 +633,11 @@ def create_server(
         require_access()
         return json.dumps(
             {
-                "submission_enabled": settings.enable_test_runs,
+                "submission_enabled": settings.test_runs_enabled,
                 "host_id": settings.write_host or None,
                 "jail_name": settings.write_jail or None,
                 "submission_scope": RUN_SCOPE
-                if auth and settings.enable_test_runs
+                if auth and settings.test_runs_enabled
                 else None,
             }
         )
@@ -568,6 +658,10 @@ def create_server(
             "Identify missing data or truncated results. Use read-only tools throughout."
         )
 
+    if read_jobs:
+        jobs.register(server, factory, require_access, read_only, submit, WRITE_SCOPE,
+                      writable=typed_jobs, scope_meta=scope_meta)
+    builder.register(server, factory, require_access, read_only)
     return server
 
 

@@ -1,1 +1,2 @@
 recursive-include docs *.md
+include scripts/catalog.py scripts/schema_index.py

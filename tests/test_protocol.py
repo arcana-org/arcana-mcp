@@ -89,6 +89,12 @@ def arcana_https(tmp_path):
         ],
     }
 
+    native_path = host + "/arcana-jobs:jobs/job=42"
+    native_job = {"id": "42", "kind": "if-address", "state": "unconfirmed",
+                  "confirm-by": "1700000025", "jail": jail["name"]}
+    image = {"name": "lab-image", "jail": "lab.build", "bytes": "4096",
+             "state": "ready", "credential": "synthetic-image-secret"}
+
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, *args):
             pass
@@ -115,6 +121,7 @@ def arcana_https(tmp_path):
                         "arcana-fleet:fleet": {"host": [{"id": "ace", "name": "lab"}]}
                     },
                     host + "/arcana-jobs:jobs/job=41": {"arcana-jobs:job": [job]},
+                    native_path: {"arcana-jobs:job": [native_job]},
                     host + "/arcana-jobs:jobs": {"arcana-jobs:jobs": {"job": [job]}},
                     host + "/arcana-jails:jails": {
                         "arcana-jails:jails": {"jail": [jail]}
@@ -134,7 +141,23 @@ def arcana_https(tmp_path):
                     self.reply(200, resources[path])
                     return
             if self.command == "POST" and path == host + "/arcana-jobs:submit":
-                self.reply(200, {"arcana-jobs:output": {"id": ["41"]}})
+                change = params["arcana-jobs:input"]["change"][0]
+                job_id = "41" if "run-test-profile" in change else "42"
+                self.reply(200, {"arcana-jobs:output": {"id": [job_id]}})
+                return
+            if self.command == "POST" and path == host + "/arcana-jobs:dry-run":
+                self.reply(200, {"arcana-jobs:output": {"step": [
+                    {"id": 1, "kind": "exec", "status": "incomplete", "label": "ifconfig",
+                     "output": "c3ludGhldGljCg=="},
+                ]}})
+                return
+            if self.command == "POST" and path == native_path + "/confirm":
+                native_job["state"] = "done"
+                self.send_response(204)
+                self.end_headers()
+                return
+            if self.command == "POST" and path == host + "/arcana-builder:builder/images":
+                self.reply(200, {"arcana-builder:output": {"image": [image]}})
                 return
             if (
                 self.command == "POST"
@@ -173,8 +196,11 @@ def arcana_https(tmp_path):
 
 
 @pytest.mark.asyncio
-async def test_mcp_client_to_arcana(arcana_https):
+@pytest.mark.parametrize("scoped", [True, False])
+async def test_mcp_client_to_arcana(arcana_https, scoped):
     env, calls = arcana_https
+    if not scoped:
+        env = {key: value for key, value in env.items() if not key.startswith("ARCANA_MCP_")}
     params = StdioServerParameters(
         command=sys.executable, args=["-m", "arcana_mcp"], env=env
     )
@@ -192,24 +218,25 @@ async def test_mcp_client_to_arcana(arcana_https):
         hosts = await session.call_tool("list_hosts")
         assert not hosts.isError, hosts.content
         assert "ace" in hosts.content[0].text
-        scoped = {"host_id": "ace", "jail_name": "lab.smoke"}
-        result = await session.call_tool("get_jail", scoped)
+        target = {"host_id": "ace", "jail_name": "lab.smoke"}
+        result = await session.call_tool("get_jail", target)
         assert not result.isError, result.content
         assert "lab.smoke" in result.content[0].text
 
         wrong = await session.call_tool(
-            "run_test_profile", {**scoped, "jail_name": "other", "profile": "smoke"}
+            "run_test_profile", {**target, "jail_name": "other", "profile": "smoke"}
         )
         assert wrong.isError
         assert not any(method == "POST" for method, _, _ in calls)
+        assert (not scoped) == ("console_change" in {tool.name for tool in tools.tools})
 
         queued = await session.call_tool(
-            "run_test_profile", {**scoped, "profile": "smoke"}
+            "run_test_profile", {**target, "profile": "smoke"}
         )
         assert not queued.isError, queued.content
         assert "41" in queued.content[0].text
         assert len([r for r in calls if r[1].endswith("/arcana-jobs:submit")]) == 1
-        recent = await session.call_tool("list_test_jobs", scoped)
+        recent = await session.call_tool("list_test_jobs", target)
         assert not recent.isError, recent.content
         assert recent.structuredContent["jobs"][0]["job_id"] == "41"
         assert (
@@ -245,6 +272,66 @@ async def test_mcp_client_to_arcana(arcana_https):
         assert "arcw_" not in json.dumps(
             [r.model_dump(mode="json") for r in (hosts, result, queued, finished)]
         )
+
+
+@pytest.mark.asyncio
+async def test_default_stdio_previews_and_confirms_safe_job(arcana_https):
+    env, calls = arcana_https
+    env = {key: value for key, value in env.items() if not key.startswith("ARCANA_MCP_")}
+    params = StdioServerParameters(
+        command=sys.executable, args=["-m", "arcana_mcp"], env=env
+    )
+    async with (
+        stdio_client(params) as (reader, writer),
+        ClientSession(reader, writer) as session,
+    ):
+        await session.initialize()
+        target = {"host_id": "ace", "jail_name": "lab.smoke"}
+        change = {"if-address": {"interface": "lo0", "address": "192.0.2.1/32"}}
+        batch = {**target, "changes": [change], "safe_timeout": 25}
+        plan = await session.call_tool("preview_job", batch)
+        assert not plan.isError, plan.content
+        assert plan.structuredContent["steps"] == [
+            {"id": 1, "kind": "exec", "status": "incomplete", "label": "ifconfig"},
+        ]
+        submitted = await session.call_tool("submit_job", {
+            **batch, "confirm": "submit host=ace/jail=lab.smoke",
+        })
+        assert not submitted.isError, submitted.content
+        assert submitted.structuredContent["job_ids"] == ["42"]
+        ref = {**target, "job_id": "42"}
+        pending = await session.call_tool("get_job", ref)
+        assert not pending.isError, pending.content
+        assert pending.structuredContent["state"] == "unconfirmed"
+        assert pending.structuredContent["confirm-by"] == "1700000025"
+        ack = await session.call_tool("confirm_job", {
+            **ref, "confirm": "confirm host=ace/jail=lab.smoke/job=42",
+        })
+        assert not ack.isError, ack.content
+        assert ack.structuredContent["acknowledged"] is True
+        done = await session.call_tool("get_job", ref)
+        assert not done.isError, done.content
+        assert done.structuredContent["state"] == "done"
+
+        images = await session.call_tool("list_builder_images", {"host_id": "ace"})
+        assert not images.isError, images.content
+        assert images.structuredContent["items"] == [
+            {"name": "lab-image", "jail": "lab.build", "bytes": "4096", "state": "ready"},
+        ]
+        assert "synthetic-image-secret" not in json.dumps(images.model_dump(mode="json"))
+
+    host = "/restconf/data/arcana-fleet:fleet/host=ace"
+    body = {"arcana-jobs:input": {"change": [{
+        "if-address": {"interface": "lo0", "address": "192.0.2.1/32", "jail": "lab.smoke"},
+        "safe": True, "safe-wait": 25,
+    }]}}
+    writes = [(path, payload) for method, path, payload in calls if method == "POST"]
+    assert writes == [
+        (host + "/arcana-jobs:dry-run", body),
+        (host + "/arcana-jobs:submit", body),
+        (host + "/arcana-jobs:jobs/job=42/confirm", {"arcana-jobs:input": {}}),
+        (host + "/arcana-builder:builder/images", {"arcana-builder:input": {}}),
+    ]
 
 
 @pytest.mark.asyncio

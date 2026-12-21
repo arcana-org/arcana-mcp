@@ -17,7 +17,7 @@ def client(handler):
 def test_catalog():
     assert len(console.ROUTES) == 84
     assert console.catalog("job-confirm", 0, 1, ())["items"][0]["model"].endswith(".json")
-    assert console.catalog("", 0, 5, ())["total"] == 84 + len(console.NODES) + len(console.OPERATIONS) + len(console.MODULES)
+    assert console.catalog("", 0, 5, ())["total"] == 84 + len(console.NODES) + len(console.OPERATIONS) + len(console.MODULES) + len(console.JOB_KINDS) + len(console.JOB_FIELDS)
     assert console.route(RESOURCE)[0] == "api_sdwan"
     assert console.route("/restconf/ds/ietf-datastores:running")[0] == "api_restconf_ds"
 
@@ -34,8 +34,8 @@ def test_bad_grants(path):
         Settings(BASE, "fixture", console_rules=("GET " + path,))
 
 
-async def test_default_read_only():
-    server = create_server(Settings(BASE, "fixture"))
+async def test_empty_console_rules_restrict_reads_and_writes():
+    server = create_server(Settings(BASE, "fixture", console_rules=()))
     names = {tool.name for tool in await server.list_tools()}
     assert "console_change" not in names
     async with client(lambda req: pytest.fail("unexpected request")) as c:
@@ -298,3 +298,155 @@ async def test_configuration_inventory_is_explicit_and_excludes_all_file_text():
         bundle["format"] = 2
         with pytest.raises(ArcanaError, match="Invalid Console JSON"):
             await console.request(c, rules, "GET", path)
+
+
+def test_native_job_catalog_distinguishes_workflow_names():
+    row = next(row for row in console.catalog("service-action", 0, 50, ())["items"]
+               if row.get("job_kind") == "service-action")
+    assert "workflow_fields" in row
+    fields = console.catalog("route_name", 0, 50, ())["items"]
+    assert any(row.get("workflow_field") == "route_name"
+               and row.get("change_field") == "route-name" for row in fields)
+
+
+@pytest.mark.parametrize("method,handler", [
+    ("GET", "api_sdwan"),
+    ("OPTIONS", "api_restconf_data"),
+])
+async def test_console_routes_by_path_and_method(method, handler):
+    assert console.route(RESOURCE, method)[0] == handler
+
+    def response(req):
+        assert req.method == method
+        assert req.url.path == RESOURCE
+        return httpx.Response(204)
+
+    async with client(response) as c:
+        result = await console.request(c, None, method, RESOURCE)
+    assert result["status"] == 204
+
+
+@pytest.mark.parametrize("path", [
+    "/restconf/data/arcana-fleet:fleet/host=1/arcana-jobs:submit",
+    "/restconf/data/arcana-fleet:fleet/host=1/arcana-jobs:dry-run",
+    "/restconf/data/arcana-fleet:fleet/host=1/arcana-jobs:%73ubmit",
+    "/restconf/ds/ietf-datastores:running/arcana-fleet:fleet/host=1/arcana-jobs:submit",
+    "/restconf/operations/arcana-jobs:job-submit",
+    "/restconf/operations/arcana-jobs:job-dry-run",
+    "/restconf/operations/job-submit",
+    "/restconf/data/arcana-fleet:fleet/host=1/arcana-jobs:submit=example",
+])
+async def test_raw_job_rpc_remains_restricted_under_all_permissions(path):
+    async with client(lambda req: pytest.fail("unexpected request")) as c:
+        with pytest.raises(ArcanaError):
+            await console.request(c, None, "POST", path)
+
+
+@pytest.mark.parametrize("operation", ["submit", "dry-run"])
+async def test_native_job_rpc_opt_in_is_exact(operation):
+    mount = "/restconf/data/arcana-fleet:fleet/host=1/arcana-jobs:"
+    path = mount + operation
+    calls = []
+
+    def response(req):
+        calls.append((req.method, req.url.path))
+        return httpx.Response(204)
+
+    async with client(response) as c:
+        for method, other in [("GET", path), ("POST", RESOURCE),
+                              ("POST", path.replace("host=1", "host=123456789")),
+                              ("POST", path.replace("/data/", "/ds/candidate/"))]:
+            with pytest.raises(ArcanaError, match="not enabled"):
+                await console.request(c, None, method, other, job_rpc=True)
+        with pytest.raises(ArcanaError):
+            await console.request(c, None, "POST", path, job_rpc=True,
+                                  body={"arcana-jobs:input": {"run-test-profile": {}}})
+        await console.request(c, ("POST " + path,), "POST", path, job_rpc=True)
+    assert calls == [("POST", path)]
+
+
+async def test_subscription_state_preserves_boolean_without_exposing_credentials():
+    path = "/restconf/data/arcana-console:hosts/host=a9/subscription"
+    data = {"token": True, "candidate": {}}
+
+    async with client(lambda req: httpx.Response(200, json=data)) as c:
+        with pytest.raises(ArcanaError):
+            await console.request(c, (), "GET", path)
+        result = await console.request(c, None, "GET", path)
+        assert result["data"] == {"token_configured": True, "candidate": {}}
+        data["token"] = "private"
+        with pytest.raises(ArcanaError, match="Sensitive response"):
+            await console.request(c, None, "GET", path)
+        data.update(token=True, candidate={"arcana-notif:token": "private"})
+        with pytest.raises(ArcanaError, match="Sensitive response"):
+            await console.request(c, None, "GET", path)
+
+
+async def test_acknowledge_console_warning_on_explicit_change_only():
+    path = ("/restconf/ds/ietf-datastores:operational/arcana-fleet:fleet/host=a9/"
+            "arcana-services:services/service=example/reload")
+    calls = []
+
+    def response(req):
+        calls.append((req.method, req.url.path, req.url.query))
+        return httpx.Response(204)
+
+    server = create_server(Settings(BASE, "fixture"), client_factory=lambda: client(response))
+    args = {"path": path, "confirm": "POST " + path,
+            "query": {"arcana-accept": "rc-conf-files,rc-conf-conflict"}}
+    await server.call_tool("console_action", args)
+    async with client(response) as c:
+        with pytest.raises(ArcanaError, match="Invalid Console request"):
+            await console.request(c, None, "GET", path, query=args["query"])
+        for tags in ("", "rc-conf-files,,", "unexpected tag", "token",
+                     "a,b,c,d,e,f,g,h,i", "x" * 65):
+            with pytest.raises(ArcanaError, match="Invalid Console request"):
+                await console.request(c, None, "POST", path, query={"arcana-accept": tags})
+    assert calls == [("POST", path, b"arcana-accept=rc-conf-files,rc-conf-conflict")]
+
+
+async def test_console_refusal_displays_only_bounded_error_identifiers():
+    refuse = {"ietf-restconf:errors": {"error": [
+        {"error-tag": "operation-failed", "error-app-tag": "rc-conf-files",
+         "error-message": "private details", "error-path": "/private"},
+        {"error-tag": "x" * 65, "error-app-tag": "Bearer credential"},
+        {"error-app-tag": "token"},
+    ]}}
+    async with client(lambda req: httpx.Response(409, json=refuse)) as c:
+        with pytest.raises(ArcanaError) as error:
+            await console.request(c, None, "PUT", RESOURCE)
+    assert error.value.status == 409
+    assert "operation-failed" in str(error.value)
+    assert "rc-conf-files" in str(error.value)
+    for name in ("private", "Bearer", "token", "x" * 65):
+        assert name not in str(error.value)
+
+
+@pytest.mark.parametrize("datastore", ["data", "ds/ietf-datastores:operational"])
+@pytest.mark.parametrize("action", ["read", "confirm", "cancel", "arcana-jobs:read", "confirm=example"])
+async def test_raw_job_actions_require_typed_tools_or_existing_exact_grants(datastore, action):
+    path = (f"/restconf/{datastore}/arcana-fleet:fleet/host=a9/"
+            f"arcana-jobs:jobs/job=42/{action}")
+    calls = []
+
+    def response(req):
+        calls.append((req.method, req.url.path))
+        return httpx.Response(204)
+
+    async with client(response) as c:
+        with pytest.raises(ArcanaError, match="mounted job action"):
+            await console.request(c, None, "POST", path)
+        assert calls == []
+        result = await console.request(c, ("POST " + path,), "POST", path)
+    assert result["status"] == 204
+    assert calls == [("POST", path)]
+
+
+async def test_console_write_rejects_a_direct_test_job_definition():
+    path = "/restconf/data/arcana-console:workflows"
+    workflow = {"workflow": [{"step": [{"job": {
+        "kind": "run-test-profile", "jail": "example", "profile": "smoke",
+    }}]}]}
+    async with client(lambda req: pytest.fail("unexpected request")) as c:
+        with pytest.raises(ArcanaError, match="Invalid Console request"):
+            await console.request(c, None, "POST", path, body={"arcana-console:workflows": workflow})

@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "arcana-mcp"
-version = "0.1.0"
+version = "0.2.0"
 description = "Jail-aware MCP server for the Arcana FreeBSD fleet manager"
 readme = "README.md"
 license = "BSD-2-Clause"
@@ -12,7 +12,7 @@ license-files = ["LICENSE"]
 requires-python = ">=3.11"
 dependencies = [
     "httpx>=0.28,<0.29",
-    "mcp>=1.27,<2",
+    "mcp>=1.30,<2",
     "PyJWT[crypto]>=2.10,<3",
 ]
 
