@@ -79,7 +79,7 @@ class Settings:
                 handler, methods = console.route(path)
             except console.ArcanaError:
                 raise ConfigError("Invalid ARCANA_MCP_CONSOLE_RULES path") from None
-            if method not in methods or console.restricted(path):
+            if method not in methods or console.restricted(path, method):
                 raise ConfigError("Unsupported Console grant")
             if method not in ("GET", "OPTIONS") and (
                 self.transport != "stdio" or self.write_host or self.enable_test_runs

@@ -147,6 +147,12 @@ in `body`. Set `yang_patch=true` for an `ietf-yang-patch:yang-patch` envelope.
 Check Console before retrying an interrupted change. The transport never
 retries a mutation or follows redirects.
 
+Grant `GET /restconf/data/arcana-console:hosts/host=a9/configuration` for
+a single host’s configuration inventory. Replace `a9` with its host ID.
+The adapter returns file paths, modes, owners, groups and package metadata.
+It omits file contents, traces and hardware details. The separate POST
+export with secrets remains unavailable.
+
 For YANG actions, `console_action` constructs the module-qualified input
 envelope using the same path rules as Arcana UI. Give it the concrete
 `path`, the exact `POST /path` grant as `confirm`, and unwrapped `inputs`.

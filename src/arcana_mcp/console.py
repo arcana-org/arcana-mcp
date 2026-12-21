@@ -71,7 +71,11 @@ def route(path):
     raise invalid()
 
 
-def restricted(path):
+def restricted(path, method=None):
+    if method == "GET" and re.fullmatch(
+        r"/restconf/data/arcana-console:hosts/host=[0-9a-f]{1,16}/configuration", path
+    ):
+        return False
     return bool(PRIVATE.search(unquote(path)) or re.search(
         r"arcana-jobs:submit|/api/(?!health$)|^/plugins/|/(shared-)?store$|"
         r"arcana-console:(settings|users|ca)(/|$)|/(export-)?configuration$", unquote(path)
@@ -125,9 +129,34 @@ def sensitive(value):
     return isinstance(value, str) and ("PRIVATE KEY-----" in value or "Bearer " in value)
 
 
-def decode(data):
+def configuration_inventory(value):
+    """Project only the format-1 manifest. Never return file contents or raw bundles."""
+    key = "arcana-console:configuration"
+    bundle = value.get(key) if isinstance(value, dict) else None
+    if not isinstance(bundle, dict) or bundle.get("ok") is not True:
+        raise ValueError
+    bundle = bundle.get("data")
+    if not isinstance(bundle, dict) or bundle.get("arcana") != "host" or bundle.get("format") != 1:
+        raise ValueError
+    result = {"format": 1}
+    for group, fields in (("files", ("path", "mode", "owner", "group")),
+                          ("packages", ("name", "origin", "version"))):
+        rows = bundle.get(group)
+        if not isinstance(rows, list):
+            raise ValueError
+        result[group] = []
+        for row in rows:
+            if not isinstance(row, dict) or not isinstance(row.get(fields[0]), str):
+                raise ValueError
+            result[group].append({k: row[k] for k in fields if isinstance(row.get(k), str)})
+    return {key: result}
+
+
+def decode(data, *, inventory=False):
     try:
         value = json.loads(data)
+        if inventory:
+            value = configuration_inventory(value)
         if sensitive(value):
             raise ArcanaError("restricted", "Sensitive response withheld.")
         return value
@@ -178,7 +207,7 @@ async def request(client, rules, method, path, query=None, body=None, etag=None,
     write = method not in ("GET", "OPTIONS")
     public = method == "GET" and (path in DISCOVERY or handler == "api_yang_module"
                                  or handler in HOST_READS)
-    if (method not in methods or restricted(path)
+    if (method not in methods or restricted(path, method)
             or not (public or f"{method} {path}" in rules)):
         raise ArcanaError("restricted", "This method and path are not enabled.")
     if bool(events) != (handler in STREAMS) or not 0 <= events <= 50:
@@ -247,7 +276,7 @@ async def request(client, rules, method, path, query=None, body=None, etag=None,
                         return {**result, "data": {"restconf": "/restconf"}}
                     if events or not (media.endswith("+json") or media == "application/json"):
                         raise ArcanaError("invalid_response", "Expected Console JSON.")
-                    result["data"] = decode(data)
+                    result["data"] = decode(data, inventory=handler == "api_config_export")
                 return result
     except (TimeoutError, httpx.RequestError):
         if write:

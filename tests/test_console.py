@@ -274,3 +274,27 @@ def test_action_rpc_envelope():
         "ietf-vn:input": {"id": 1}}
     with pytest.raises(ArcanaError):
         console.action_body("/restconf/data/not-qualified", {})
+
+
+async def test_configuration_inventory_is_explicit_and_excludes_all_file_text():
+    path = "/restconf/data/arcana-console:hosts/host=a9/configuration"
+    key = "arcana-console:configuration"
+    bundle = {"arcana": "host", "format": 1, "files": [
+        {"path": "/etc/example", "text": "private", "mode": "0644"},
+        {"path": "/etc/other", "secret": True, "text": "private"}],
+        "packages": [{"name": "example", "unknown": "private"}]}
+    rules = ("GET " + path,)
+    Settings(BASE, "fixture", console_rules=rules)
+    for rule in ("POST " + path, "GET " + path.replace("/configuration", "/export-configuration")):
+        with pytest.raises(ConfigError):
+            Settings(BASE, "fixture", console_rules=(rule,))
+    async with client(lambda req: httpx.Response(200, json={key: {"ok": True, "data": bundle}})) as c:
+        with pytest.raises(ArcanaError):
+            await console.request(c, (), "GET", path)
+        result = await console.request(c, rules, "GET", path)
+        assert result["data"][key] == {"format": 1, "files": [
+            {"path": "/etc/example", "mode": "0644"}, {"path": "/etc/other"}],
+            "packages": [{"name": "example"}]}
+        bundle["format"] = 2
+        with pytest.raises(ArcanaError, match="Invalid Console JSON"):
+            await console.request(c, rules, "GET", path)
