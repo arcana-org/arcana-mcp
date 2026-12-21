@@ -147,6 +147,24 @@ in `body`. Set `yang_patch=true` for an `ietf-yang-patch:yang-patch` envelope.
 Check Console before retrying an interrupted change. The transport never
 retries a mutation or follows redirects.
 
+For YANG actions, `console_action` constructs the module-qualified input
+envelope using the same path rules as Arcana UI. Give it the concrete
+`path`, the exact `POST /path` grant as `confirm`, and unwrapped `inputs`.
+For example, with a grant for
+`POST /restconf/data/arcana-console:runs/run=42/stop`, pass that path
+and omit inputs to send an empty `arcana-console:input`. Use the same
+tool for workflow runs, job cancellation or confirmation, and agent
+management actions. Grant a particular action only on a dedicated write
+server. The read-only deployment exposes no mutation tools.
+
+Search `console_catalog` for a node such as `runs/run=*/approve`.
+The node rows report the Console role and tenant rules from `cnodes.c`.
+The longest matching node wins, with exact matches preferred. An asterisk
+represents one key in the catalog only. The `api_access` field describes
+what the Console permits for API identities, subject to the maker's rights.
+An `interactive_write` requires a signed-in operator in the Console.
+Adapter restrictions and exact grants apply independently.
+
 Regenerate the index from a trusted checkout with
 `python3 scripts/catalog.py ../arcana > src/arcana_mcp/catalog.py`.
 

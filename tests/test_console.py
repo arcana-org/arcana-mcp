@@ -17,7 +17,7 @@ def client(handler):
 def test_catalog():
     assert len(console.ROUTES) == 84
     assert console.catalog("job-confirm", 0, 1, ())["items"][0]["model"].endswith(".json")
-    assert console.catalog("", 0, 5, ())["total"] == 84 + len(console.OPERATIONS) + len(console.MODULES)
+    assert console.catalog("", 0, 5, ())["total"] == 84 + len(console.NODES) + len(console.OPERATIONS) + len(console.MODULES)
     assert console.route(RESOURCE)[0] == "api_sdwan"
     assert console.route("/restconf/ds/ietf-datastores:running")[0] == "api_restconf_ds"
 
@@ -235,3 +235,42 @@ def test_schema_traversal():
 def test_schema_rejects_malformed_nodes(doc):
     with pytest.raises(ArcanaError):
         console.schema_nodes(doc, "", None, 0, 1)
+
+
+def test_management_catalog():
+    rows = console.catalog("settings/telegram-test", 0, 10, ())["items"]
+    node = next(row for row in rows if "node" in row)
+    assert node["interactive_write"] and node["adapter_restricted"]
+    assert node["write_role"] == "owner"
+    assert console.catalog("runs/run=*/approve", 0, 10, ())["items"][0]["api_access"] == "write"
+
+
+@pytest.mark.parametrize("suffix,module", [
+    ("arcana-console:workflows/workflow=example/run", "arcana-console"),
+    ("arcana-fleet:fleet/host=1/arcana-jobs:jobs/job=42/confirm", "arcana-jobs"),
+    ("arcana-console:runs/run=prefix:value/stop", "arcana-console"),
+])
+async def test_management_action(suffix, module):
+    import json
+    path = "/restconf/data/" + suffix
+    rule = "POST " + path
+    calls = []
+
+    def handle(req):
+        calls.append((req.method, req.url.path, json.loads(req.content)))
+        return httpx.Response(204)
+
+    server = create_server(Settings(BASE, "fixture", console_rules=(rule,)),
+                           client_factory=lambda: client(handle))
+    for other, confirm in [(path, ""), (path + "x", rule + "x")]:
+        with pytest.raises(Exception, match="exact granted"):
+            await server.call_tool("console_action", {"path": other, "confirm": confirm})
+    await server.call_tool("console_action", {"path": path, "confirm": rule})
+    assert calls == [("POST", path, {module + ":input": {}})]
+
+
+def test_action_rpc_envelope():
+    assert console.action_body("/restconf/operations/ietf-vn:vn-compute", {"id": 1}) == {
+        "ietf-vn:input": {"id": 1}}
+    with pytest.raises(ArcanaError):
+        console.action_body("/restconf/data/not-qualified", {})

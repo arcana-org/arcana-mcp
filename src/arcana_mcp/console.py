@@ -7,7 +7,7 @@ from urllib.parse import unquote, urlencode
 
 import httpx
 
-from .catalog import MODULES, OPERATIONS, ROUTES
+from .catalog import MODULES, NODES, OPERATIONS, ROUTES
 from .client import ArcanaError, MAX_RESPONSE, MEDIA_TYPE
 
 DISCOVERY = {
@@ -78,6 +78,20 @@ def restricted(path):
     ))
 
 
+def action_body(path, inputs):
+    """Match the Console UI's module_of(), excluding namespaces in list keys."""
+    if not path.startswith(("/restconf/data/", "/restconf/operations/")):
+        raise invalid()
+    for component in reversed(path.split("/")):
+        node = component.partition("=")[0]
+        if ":" in node:
+            module = node.partition(":")[0]
+            if not re.fullmatch(r"[a-zA-Z_][a-zA-Z_0-9.-]*", module):
+                raise invalid()
+            return {module + ":input": inputs or {}}
+    raise invalid()
+
+
 def catalog(search, offset, limit, rules):
     rows = []
     for pattern, handler, methods in ROUTES:
@@ -89,6 +103,11 @@ def catalog(search, offset, limit, rules):
         if handler in STREAMS:
             row["tool"] = "console_events"
         rows.append(row)
+    for path, exact, read, write, tenant, access in NODES:
+        rows.append({"node": path, "exact": exact, "read_role": read,
+                     "write_role": write, "tenant": tenant, "api_access": access,
+                     "interactive_write": access != "write",
+                     "adapter_restricted": restricted(path)})
     rows.extend({"operation": op, "model": f"/yang/{module}.json"} for op, module in OPERATIONS)
     rows.extend({"module": name, "model": f"/yang/{name}.json"} for name in MODULES)
     matches = [r for r in rows if search.casefold() in str(r).casefold()]

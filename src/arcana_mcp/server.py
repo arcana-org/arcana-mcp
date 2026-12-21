@@ -340,6 +340,22 @@ def create_server(
             except ArcanaError as error:
                 raise ToolError(f"{error.code}: {error.message}") from None
 
+    if any(rule.startswith(("POST /restconf/data/", "POST /restconf/operations/"))
+           for rule in rules):
+        @server.tool(annotations=submit)
+        async def console_action(
+            path: str, confirm: str, inputs: dict[str, Any] | None = None,
+            query: dict[str, str] | None = None, if_match: str | None = None,
+        ) -> dict[str, Any]:
+            """Invoke a granted YANG action or RPC. Supply unwrapped inputs and confirm 'POST /path'."""
+            if confirm != f"POST {path}" or confirm not in rules:
+                raise ToolError("Confirm the exact granted POST path.")
+            try:
+                body = console.action_body(path, inputs)
+            except ArcanaError as error:
+                raise ToolError(error.message) from None
+            return await console_call("POST", path, body=body, query=query, etag=if_match)
+
     if any(not rule.startswith(("GET ", "OPTIONS ")) for rule in rules):
         @server.tool(annotations=submit)
         async def console_change(
