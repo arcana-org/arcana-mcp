@@ -200,7 +200,7 @@ class ArcanaClient:
             follow_redirects=False,
             trust_env=False,
             limits=httpx.Limits(max_connections=12, max_keepalive_connections=6),
-            timeout=httpx.Timeout(15.0, connect=5.0, pool=5.0),
+            timeout=httpx.Timeout(15.0, pool=5.0),
         )
 
     async def __aenter__(self):

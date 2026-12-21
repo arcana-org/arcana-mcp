@@ -752,3 +752,15 @@ async def test_inventory_refuses_bad_input_and_nested_values():
         for opts in ({"jail_name": "../x"}, {"limit": 257}, {"offset": -1}, {}):
             with pytest.raises(ArcanaError):
                 await api.inventory("a9", "service", **opts)
+
+
+async def test_resolver_fallback_fits_connection_budget():
+    def check(request):
+        # A jail's resolver may spend two five-second intervals on fallback.
+        assert 10 < request.extensions["timeout"]["connect"] < 30
+        assert request.extensions["timeout"]["pool"] == 5
+        return httpx.Response(200, json={"arcana-fleet:fleet": {"host": []}})
+
+    async with ArcanaClient("https://console.invalid", "fixture",
+                            transport=httpx.MockTransport(check)) as client:
+        await client.list_hosts()
